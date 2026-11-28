@@ -205,6 +205,9 @@ async def _forward(token: str, request: Request, path: str) -> Response:
                 logger.info("Engine proxy: %s key …%s has no Anthropic API; translating to OpenAI", provider, lease.tail)
                 continue
             outcome, retry = llm.classify(upstream.status_code, message, upstream.headers, lease.provider.id)
+            logger.warning("Engine proxy: %s %s model=%s -> HTTP %s (%s): %s", provider,
+                           "OpenAI protocol" if openai_mode else "Anthropic API", model, upstream.status_code,
+                           outcome, message[:300])
             await key_pool.release(lease, outcome, status=upstream.status_code, retry_after=retry)
             if outcome in KEY_PROBLEMS:
                 logger.info("Engine proxy: %s key …%s -> %s; trying another key", provider, lease.tail, outcome)
