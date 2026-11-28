@@ -95,6 +95,41 @@ class KeyPool:
 
     # ------------------------------------------------------------ lease / release
 
+    # «custom» keys may point at different aggregators (one base URL each): a model goes only to the
+    # aggregators that list it. {(user, base url): (when, {model ids})}
+    _custom_models: dict = {}
+
+    async def custom_index(self, user_id: int, *, force: bool = False) -> dict[str, list[str]]:
+        """{base url: model ids} of the user's «custom» aggregators (10 minutes cached)."""
+        from app.security import decrypt_str
+
+        async with self.sessions() as db:
+            keys = list((await db.execute(select(ApiKey).where(
+                ApiKey.user_id == user_id, ApiKey.provider == "custom",
+                ApiKey.status.in_(("available", "limited"))))).scalars())
+        out: dict[str, list[str]] = {}
+        for key in sorted(keys, key=lambda k: k.status != "available"):
+            base = (key.base_url or "").rstrip("/")
+            if not base or base in out:
+                continue
+            cached = self._custom_models.get((user_id, base))
+            if cached and not force and time.monotonic() - cached[0] < (600 if cached[1] else 60):
+                out[base] = sorted(cached[1])
+                continue
+            client = llm.make_client(get_provider("custom"), decrypt_str(key.key_encrypted), key.base_url)
+            try:
+                names = await client.models()
+            except Exception:
+                names = []
+            finally:
+                try:
+                    await client.close()
+                except Exception:
+                    pass
+            self._custom_models[(user_id, base)] = (time.monotonic(), set(names))
+            out[base] = sorted(names)
+        return out
+
     async def _try_lease(self, user_id: int, provider_id: str, model: str) -> Lease | str:
         """A lease, or why there is none: "none" (no usable key at all) | "wait"."""
         from app.security import decrypt_str
@@ -104,6 +139,11 @@ class KeyPool:
             async with self.sessions() as db:
                 keys = list((await db.execute(select(ApiKey).where(
                     ApiKey.user_id == user_id, ApiKey.provider == provider_id))).scalars())
+            if provider_id == "custom" and model and len({(k.base_url or "").rstrip("/") for k in keys}) > 1:
+                serving = {base for (uid, base), (_, names) in self._custom_models.items()
+                           if uid == user_id and model in names}
+                if serving:  # only the aggregators that have this model
+                    keys = [k for k in keys if (k.base_url or "").rstrip("/") in serving]
             usable = [k for k in keys if k.status == "available"]
             free = [k for k in usable if not limit or self._busy[k.id] < limit]
             if not free:
@@ -117,6 +157,11 @@ class KeyPool:
     async def lease(self, user_id: int, provider_id: str, model: str, *, max_wait: float | None = None,
                     should_continue=None, on_wait=None) -> Lease:
         get_provider(provider_id)  # unknown provider -> ValueError
+        if provider_id == "custom" and model:
+            try:
+                await self.custom_index(user_id)  # which «custom» aggregator has the model
+            except Exception:
+                logger.debug("custom model index failed", exc_info=True)
         max_wait = float(max_wait if max_wait is not None else _setting("KEYPOOL_MAX_WAIT_SECONDS", 1800))
         started, told = time.monotonic(), False
         while True:

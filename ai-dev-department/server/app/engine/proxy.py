@@ -198,7 +198,8 @@ async def _forward(token: str, request: Request, path: str) -> Response:
             await upstream.aclose()
             await client.aclose()
             message = llm._error_message(upstream)
-            if not openai_mode and lease.provider.kind == "openai" and upstream.status_code in (404, 405):
+            if (not openai_mode and lease.provider.kind == "openai" and upstream.status_code in (404, 405)
+                    and "model" not in message.lower()):  # no such route (not: no such model)
                 # this aggregator has no /v1/messages after all: speak OpenAI to it from now on
                 _OPENAI_ONLY.add(lease.key_id)
                 await key_pool.release(lease, OK)
@@ -229,7 +230,19 @@ async def _forward(token: str, request: Request, path: str) -> Response:
             await upstream.aclose()
             await client.aclose()
             try:
-                msg = translate.from_openai(json.loads(data), model)
+                parsed = json.loads(data)
+                if isinstance(parsed, dict) and parsed.get("error") and not parsed.get("choices"):
+                    # an error inside a 200 answer (e.g. «all hosts are at capacity»): busy, try again
+                    err = parsed["error"] if isinstance(parsed["error"], dict) else {"message": str(parsed["error"])}
+                    logger.warning("Engine proxy: %s model=%s -> error in the answer: %s", provider, model,
+                                   str(err.get("message"))[:300])
+                    await key_pool.release(lease, TRANSIENT)
+                    transient += 1
+                    if transient <= 3:
+                        await asyncio.sleep(min(15.0, 3.0 * transient))
+                        continue
+                    return _anthropic_error(529, "overloaded_error", str(err.get("message") or "the provider is busy"))
+                msg = translate.from_openai(parsed, model)
             except ValueError:
                 await key_pool.release(lease, TRANSIENT)
                 return _anthropic_error(502, "api_error", "the provider did not answer with JSON")

@@ -203,13 +203,17 @@ async def all_models(user: Annotated[User, Depends(get_current_user)],
     async def one(pid: str) -> dict:
         try:
             data = await models(pid, user, db)
+            if data.get("groups"):
+                return [{"provider": pid, "name": f"{PROVIDERS[pid].name} · {g['host']}", "models": g["models"],
+                         **({} if g["models"] else {"error": "список моделей недоступен"})} for g in data["groups"]]
             return {"provider": pid, "name": PROVIDERS[pid].name, "models": data.get("models", [])}
         except HTTPException as exc:
             return {"provider": pid, "name": PROVIDERS[pid].name, "models": [], "error": str(exc.detail)}
 
     out = []
     for pid in providers:  # one by one: they share the db session
-        out.append(await one(pid))
+        got = await one(pid)
+        out.extend(got if isinstance(got, list) else [got])
     return {"providers": out}
 
 
@@ -220,6 +224,14 @@ async def models(provider: Annotated[str, Query()], user: Annotated[User, Depend
         prov = get_provider(provider)
     except ValueError:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Unknown provider") from None
+    if provider == "custom":  # several «custom» aggregators: each its own list
+        index = await key_pool.custom_index(user.id)
+        if not index:
+            return {"provider": provider, "models": [], "note": "no key"}
+        groups = [{"base": b, "host": b.split("//")[-1].split("/")[0], "models": m} for b, m in index.items()]
+        if not any(g["models"] for g in groups):
+            raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not list models of the custom aggregators")
+        return {"provider": provider, "models": sorted({x for g in groups for x in g["models"]}), "groups": groups}
     cached = _MODELS_CACHE.get((user.id, provider))
     if cached and time.monotonic() - cached[0] < 600:
         return {"provider": provider, "models": cached[1]}

@@ -336,3 +336,37 @@ def test_freellmapi_is_a_provider_claude_code_reaches_directly():
     assert p.base_url == "http://127.0.0.1:3001/v1" and p.default_model == "auto" and not p.needs_base_url
     assert proxy.anthropic_base("freellmapi", None) == "http://127.0.0.1:3001"  # its /v1/messages, no translation
     assert claude_code.anthropic_capable(AgentSpec(role="Orchestrator", provider="freellmapi", model="auto"))
+
+
+def test_two_custom_aggregators_are_not_mixed(api, monkeypatch):
+    """AnyModel-like and dahl-like «custom» keys: a model goes to the aggregator that lists it,
+    and the model menu shows each aggregator on its own."""
+    from app.agents import llm
+    from app.agents.keypool import key_pool
+
+    lists = {"agg-a.example": ["cc/claude-opus-5-5"], "agg-b.example": ["deepseek-ai/DeepSeek-V4-Flash-0731"]}
+
+    def handler(request):
+        return httpx.Response(200, json={"data": [{"id": m} for m in lists[request.url.host]]})
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(llm, "CLIENT_FACTORY", lambda p, s, b: llm.OpenAICompatible(p, s, b, transport=transport))
+    key_pool._custom_models.clear()
+    for secret, host in (("sk-agga-1111", "agg-a.example"), ("sk-aggb-2222", "agg-b.example")):
+        assert api.post("/api/keys", json={"provider": "custom", "key": secret,
+                                           "base_url": f"https://{host}/v1"}).status_code == 201
+    me = api.get("/api/auth/me").json()
+
+    async def tails(model):
+        out = set()
+        for _ in range(4):
+            lease = await key_pool.lease(me["id"], "custom", model)
+            out.add(lease.tail)
+            await key_pool.release(lease, "ok")
+        return out
+
+    assert asyncio.run(tails("deepseek-ai/DeepSeek-V4-Flash-0731")) == {"2222"}
+    assert asyncio.run(tails("cc/claude-opus-5-5")) == {"1111"}
+    groups = [p for p in api.get("/api/keys/models/all").json()["providers"] if p["provider"] == "custom"]
+    assert {g["name"].split(" · ")[-1]: g["models"] for g in groups} == {
+        "agg-a.example": ["cc/claude-opus-5-5"], "agg-b.example": ["deepseek-ai/DeepSeek-V4-Flash-0731"]}
