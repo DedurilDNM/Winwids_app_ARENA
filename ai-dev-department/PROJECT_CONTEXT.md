@@ -1,0 +1,141 @@
+# AIDD — контекст проекта для нового чата с ИИ
+
+Этот файл даёт ИИ-ассистенту всё, что нужно знать о проекте, чтобы продолжить работу без истории
+переписки. Актуально на коммит ветки `ccr-962c893d-ko3ac4` от 29.11.2026.
+
+## Кто и как работает
+
+- Владелец — Артём: студент, разработчик, 3D-художник. Пишет по-русски, часто с телефона.
+- Ответы — коротко и по делу, по-русски. Подробности — только если он просит.
+- Ассистент работает как ведущий разработчик: план → изучение → реализация по шагам → тесты на каждом
+  этапе → коммит и пуш → короткий отчёт с командой обновления сервера.
+- Сообщения коммитов — по-английски, без идентификаторов моделей.
+
+## Обязательные правила (договорённости с владельцем)
+
+1. **Секреты никогда не в чат и не в код.** Ключи API, GitHub-токены — только в интерфейсе приложения
+   (хранятся зашифрованными). Если владелец показал ключ в чате — посоветовать перевыпустить.
+2. **Браузерная часть выключена и не включается.** Хостинг (InstaBox) предупредил о запрете
+   мультиаккаунтного браузерного ПО (Camoufox) и «фарма». Camoufox удалён с сервера,
+   `BROWSER_ENABLED=false` по умолчанию. Не предлагать обход лимитов через много IP/аккаунтов,
+   анонимные эндпоинты и т.п. Ключи провайдеров — только свои, в пределах их квот.
+3. **Не читать и не выводить адрес/заголовок/текст страницы сервиса браузерного движка** (старое правило
+   владельца; в коде сервис задаётся только `SERVICE_URL` в `.env`, его название в коде не упоминается).
+4. Личные данные владельца (e-mail и т.п.) не передавать во внешние сервисы.
+
+## Что это за продукт
+
+**AIDD (AI Dev Department)** — веб-приложение (PWA) «отдел ИИ-агентов». Пользователь пишет задачу в чат
+(как в Claude/ChatGPT), агенты пишут код, документы, прототипы, работают с GitHub-репозиторием и
+показывают шаги прямо в чате. Тёмный интерфейс в стиле приложения Claude и opencode.
+
+### Главные возможности
+- **Чаты**: режимы «Отдел» (ведущий + суб-агенты по ролям), «Один агент», «План». Продолжение разговора
+  в том же чате. Вложения файлов (`uploads/`). Черновик сообщения сохраняется.
+- **Выбор модели** в чате (меню с поиском, группы по агрегаторам) и **«Мышление»** на сообщение:
+  Авто / low / medium / high / xhigh / max.
+- **Файлы в чате**: агент шлёт файлы (SendFile) — HTML-прототип открывается живым (в песочнице),
+  картинки, PDF, таблицы (xlsx/csv), документы Word/PowerPoint на скачивание.
+- **Скриншоты**: агент снимает свои страницы (Screenshot, компьютер 1440×900 и телефон 390×844),
+  видит картинки и правит вёрстку. Chromium (Playwright `chromium-headless-shell`).
+- **Изменения**: снимки папки чата (отдельный git `.aidd-git`), панель «Изменения» с diff, архив .zip.
+- **GitHub**: чат на репозитории — клон, ветка `aidd/chat-N`, коммит на каждый ход, кнопка PR.
+  Токен GitHub — fine-grained (Contents RW, Pull requests RW). `screenshots/`, `uploads/`, `.home/` не коммитятся.
+- **Котёл ключей**: ключи любых агрегаторов в общем пуле, ротация: при лимите/кончились кредиты/ключ
+  отклонён — следующий ключ; ограниченные ключи перепроверяются раз в 5 минут и возвращаются.
+- **Модели и роли**: Оркестратор, Архитектор, Кодер, Ревьюер, Тестер, Интегратор — у каждой модель,
+  «Усилие», инструменты, скиллы, свои инструкции. Автоподбор (сильнейшая — ведущей, далее по убыванию,
+  с запасными моделями) не трогает роли, выбранные вручную.
+- **Скиллы** как в Claude Code (папка со SKILL.md): встроенные (docx, xlsx, pptx, pdf, html-prototype,
+  frontend-design, code-review, write-tests, debugging), свои (текст, .zip, любая ссылка GitHub —
+  находит все SKILL.md), кнопка «Официальные скиллы Anthropic» (github.com/anthropics/skills).
+
+### Два движка агентов
+1. **Claude Code (основной)** — `server/app/engine/`. На каждое сообщение запускается настоящий
+   `claude -p --output-format stream-json` в папке чата, в песочнице bubblewrap (видна только папка чата;
+   данные сервера, `.env`, домашняя папка скрыты). HOME = `.home` чата, сессия продолжается (`--resume`).
+   - `proxy.py` — модельный прокси `/api/llm-proxy/<токен хода>`: ключи берутся из котла, Claude Code
+     ключей не видит. Агрегаторам с Anthropic-форматом — напрямую, остальным — перевод.
+   - `translate.py` — перевод Anthropic Messages ↔ OpenAI chat completions (поток, вызовы инструментов).
+     Так Claude Code работает и на Groq, Gemini, Mistral, OpenRouter и др. Теряется: thinking/effort, кэш, веб-поиск.
+   - `mcp_server.py` — MCP-сервер «aidd» с инструментами SendFile и Screenshot.
+   - `claude_code.py` — запуск, роли → агенты Claude Code (`--agents`, у каждой своя модель), `--effort`,
+     `--fallback-model`, `--autocompact 160000` (иначе для незнакомого имени модели окно считается 1M и
+     токены улетают), WebSearch выключен для агрегаторов (это серверный инструмент Anthropic),
+     текст задачи передаётся после `--`, события stream-json → события чата.
+   - Журнал по каждому вызову модели: `grep "Engine call\|Engine proxy" server/data/uvicorn.log`.
+2. **Встроенные агенты** — `server/app/agents/` (runtime, department, tools, skills, llm). Работают, если
+   Claude Code не установлен или выбран «Встроенный» движок.
+
+Выбор: Настройки → Модели и роли → «Движок» (Авто / Claude Code / Встроенный).
+
+### Агрегаторы (провайдеры)
+`server/app/agents/providers.py`: OpenRouter, Anthropic, OpenAI, Groq, DeepSeek, Together, Mistral,
+Google Gemini, xAI, Cerebras, Fireworks, **«Свой (OpenAI-совместимый)»** (адрес из ключа, обычно
+`https://host/v1`; можно несколько «Своих» — котёл не смешивает их: модель идёт туда, где она есть),
+**FreeLLMAPI** (локальный маршрутизатор бесплатных тарифов).
+- У владельца: AnyModel (`https://anymodel.org/v1`, модели вида `cc/claude-opus-5-5`, есть Anthropic-формат,
+  но медленный, без кэша) и dahl.global (`https://inference.dahl.global/v1`, только OpenAI-формат,
+  бывает «all hosts are at capacity»).
+- **FreeLLMAPI** (github.com/tashfeenahmed/freellmapi, MIT): отдельный сервис `freellmapi` на
+  `127.0.0.1:3001`, ставится `deploy/install-freellmapi.sh`. Панель — только через туннель
+  (`cloudflared tunnel --url http://127.0.0.1:3001` временно, или `ssh -L 3001:127.0.0.1:3001`).
+  В панели: свои ключи провайдеров (Gemini, Groq, Cerebras, Mistral, OpenRouter…), вкладка
+  «Ключи → Единый ключ API» → `freellmapi-…` вставить в приложение. Модель `auto`.
+
+## Устройство кода
+
+```
+ai-dev-department/
+  server/                 FastAPI + SQLAlchemy (async SQLite), Python 3.13
+    app/main.py           приложение, роутеры, CSP, раздача web/ с версией в адресах (кэш не мешает)
+    app/config.py         настройки (.env): ENGINE*, AGENT_*, KEYPOOL_*, BROWSER_ENABLED, GITHUB_GIT_URL…
+    app/models.py         User(engine), ApiKey, AgentRole(tools_seen), AgentRun(mode, model, effort), Chat(repo, branch, pr_url, engine_session)…
+    app/api/              keys.py (котёл, /models/all), department.py (роли, скиллы, /api/engine), chats.py, github.py…
+    app/agents/           keypool, llm, providers, runtime, department, tools, skills(+skills_builtin), screenshot, snapshots, repo, model_picker
+    app/engine/           claude_code, proxy, translate, mcp_server
+    tests/                pytest (~260 тестов; test_engine, test_translate, test_screenshots, test_chats…)
+  web/                    PWA без сборки: vanilla JS, h()-хелпер, только textContent
+    js/views/chat.js      чат, композер, вложения, изменения
+    js/views/department.js  ключи, роли, движок, скиллы
+    js/models.js          меню моделей с поиском
+    sw.js                 service worker (network-first)
+    tests/                e2e на Playwright: e2e-chat, e2e-dept, e2e-engine (настоящий Claude Code),
+                          e2e-engine-openai; fake_llm.py — подставной агрегатор (OpenAI и Anthropic форматы)
+  deploy/                 install.sh, install-service.sh (systemd aidd), install-freellmapi.sh, cleanup.sh, setup-cloudflare.sh
+  API_DEPARTMENT_PLAN.md  подробная документация API-отдела, движка, скриншотов, FreeLLMAPI
+```
+
+Старая часть проекта (фазы 1–5, «Проекты (браузер)», браузерные аккаунты, VNC) — исторически
+управляла веб-интерфейсом ИИ-сервиса через браузер. Сейчас **выключена** (см. правила).
+
+## Сервер владельца
+
+- InstaBox, пользователь `user`, проект в `/opt/Winwids_app_ARENA`, ветка `ccr-962c893d-ko3ac4`.
+- Сервисы: `aidd` (uvicorn 127.0.0.1:8000), `cloudflared-aidd` (туннель на домен), `freellmapi` (3001).
+- Claude Code установлен: `~/.local/bin/claude` (2.1.x). bubblewrap установлен.
+- Обновление:
+  ```
+  cd /opt/Winwids_app_ARENA && git pull origin ccr-962c893d-ko3ac4 && git log --oneline -1 && sudo systemctl restart aidd
+  ```
+- Ошибка Cloudflare 1033 → `sudo systemctl restart aidd cloudflared-aidd`.
+- Логи: `server/data/uvicorn.log`; `journalctl -u freellmapi`.
+
+## Тесты (как проверять изменения)
+
+```
+cd ai-dev-department/server && python -m pytest -q -p no:cacheprovider        # ~11 минут
+python3 web/tests/fake_llm.py 9200 &
+FRESH=1 web/tests/e2e-server.sh && NODE_PATH=$(npm root -g) ADMIN_PASSWORD=adminpass123 node web/tests/e2e-chat.mjs
+FRESH=1 ENGINE=claude_code web/tests/e2e-server.sh && ... node web/tests/e2e-engine.mjs   # и e2e-engine-openai.mjs
+```
+В тестах движок по умолчанию `native`, браузерная часть включена только с фейковым Camoufox.
+
+## Известные ограничения и открытые вопросы
+
+- AnyModel медленный (первый байт 6–45 с на шаг, «hi» однажды 7 минут), без кэша → долго и дорого.
+  Решение — быстрый агрегатор для ведущей модели или официальный ключ Anthropic.
+- Бесплатные модели (FreeLLMAPI, Groq, Gemini Flash) слабее Claude: для лёгких ролей, не для ведущего.
+- Веб-поиск через агрегаторы недоступен (модель ищет через WebFetch по поисковой странице).
+- Возможные следующие шаги: убрать из интерфейса пункты браузерной части; бесплатные модели для
+  служебных запросов; скриншоты реальных сайтов только через фильтрующий прокси.
