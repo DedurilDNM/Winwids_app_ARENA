@@ -98,9 +98,10 @@ Type=notify
 DynamicUser=yes
 # the token is read from the environment, so it is not visible in the process list
 EnvironmentFile=/etc/cloudflared/ai-dept.env
-# http2 over TCP: QUIC (UDP) through NAT can stall requests at random
-ExecStart=$CF --no-autoupdate tunnel --protocol http2 run
-Restart=on-failure
+# http2 over TCP: QUIC (UDP) through NAT can stall requests at random; IPv4 to the edge only (no IPv6
+# out on many VMs); /ready on the metrics port lets deploy/install-watchdog.sh restart a stuck tunnel
+ExecStart=$CF --no-autoupdate tunnel --edge-ip-version 4 --metrics 127.0.0.1:20241 --protocol http2 run
+Restart=always
 RestartSec=5
 TimeoutStartSec=0
 NoNewPrivileges=yes
