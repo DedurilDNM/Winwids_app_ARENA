@@ -1,0 +1,18 @@
+{
+  "name": "aidd-desktop",
+  "productName": "AIDD",
+  "version": "1.0.0",
+  "description": "AIDD for Windows: a window to your AIDD server",
+  "main": "main.js",
+  "license": "UNLICENSED",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "build:win": "electron-packager . AIDD --platform=win32 --arch=x64 --icon=icon.ico --out=dist --overwrite --asar --app-copyright=AIDD --win32metadata.ProductName=AIDD --win32metadata.FileDescription=AIDD --ignore=^/dist --ignore=^/build.sh --ignore=^/node_modules --ignore=^/README.md",
+    "build:linux": "electron-packager . AIDD --platform=linux --arch=x64 --out=dist --overwrite --asar --ignore=^/dist --ignore=^/build.sh"
+  },
+  "devDependencies": {
+    "@electron/packager": "18.3.6",
+    "electron": "33.4.11"
+  }
+}

@@ -27,7 +27,7 @@ const browser = await chromium.launch();
 const page = await (await browser.newContext({ viewport: { width: 1366, height: 1000 } })).newPage();
 const problems = [];
 page.on("pageerror", (e) => problems.push(e.message));
-await page.goto(`${BASE}/app/#/projects/new`);
+await page.goto(`${BASE}/classic/#/projects/new`);
 await page.fill("input[name=email]", "admin@local");
 await page.fill("input[name=password]", process.env.ADMIN_PASSWORD);
 await page.click("button[type=submit]");

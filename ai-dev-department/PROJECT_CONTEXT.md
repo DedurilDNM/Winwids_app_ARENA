@@ -88,21 +88,34 @@ Google Gemini, xAI, Cerebras, Fireworks, **«Свой (OpenAI-совместим
 ```
 ai-dev-department/
   server/                 FastAPI + SQLAlchemy (async SQLite), Python 3.13
-    app/main.py           приложение, роутеры, CSP, раздача web/ с версией в адресах (кэш не мешает)
+    app/main.py           приложение, роутеры, CSP, раздача ui/ (/app) и web/ (/classic) с версией в адресах, /download/*
     app/config.py         настройки (.env): ENGINE*, AGENT_*, KEYPOOL_*, BROWSER_ENABLED, GITHUB_GIT_URL…
     app/models.py         User(engine), ApiKey, AgentRole(tools_seen), AgentRun(mode, model, effort), Chat(repo, branch, pr_url, engine_session)…
     app/api/              keys.py (котёл, /models/all), department.py (роли, скиллы, /api/engine), chats.py, github.py…
     app/agents/           keypool, llm, providers, runtime, department, tools, skills(+skills_builtin), screenshot, snapshots, repo, model_picker
     app/engine/           claude_code, proxy, translate, mcp_server
-    tests/                pytest (~260 тестов; test_engine, test_translate, test_screenshots, test_chats…)
-  web/                    PWA без сборки: vanilla JS, h()-хелпер, только textContent
+    tests/                pytest (~265 тестов; test_engine, test_translate, test_screenshots, test_chats…)
+  ui/                     ОСНОВНОЙ клиент на /app/ — дизайн «AIDD Desktop» (прототип дизайнера, маскот Сова),
+                          настоящий API, RU/EN (js/i18n.js), телефонная вёрстка (css/mobile.css), PWA.
+    js/app.js             каркас: заголовок, боковая панель (сессии по репозиториям), меню пользователя
+                          (только Настройки · Язык · Выйти), маршруты
+    js/views/session.js   новая сессия (движок + сервер) и сессия: события → шаги, суб-агенты, план, вложения,
+                          панель изменений, PR; js/composer.js — поле ввода, репозиторий/ветка/модель/мышление/режим
+    js/views/pages.js     поиск, артефакты (/api/chats/artifacts), плагины (скиллы, встроенные интеграции)
+    js/views/settings.js  ключи, модели и роли, движок, GitHub, профиль, язык, приложения (скачать для Windows)
+    Разметка — строки, всё с сервера через esc() (и markdown()); CSP: скрипты только свои, стили inline можно.
+  desktop/                приложение для Windows (Electron): окно на <сервер>/app/, адрес сервера при первом
+                          запуске, кнопки окна поверх заголовка. Сборка: deploy/build-desktop.sh (на сервере) →
+                          Настройки → Приложения → Скачать (/download/AIDD-Windows.zip)
+  web/                    классический клиент на /classic/ (старый): vanilla JS, h()-хелпер, только textContent
     js/views/chat.js      чат, композер, вложения, изменения
     js/views/department.js  ключи, роли, движок, скиллы
     js/models.js          меню моделей с поиском
     sw.js                 service worker (network-first)
     tests/                e2e на Playwright: e2e-chat, e2e-dept, e2e-engine (настоящий Claude Code),
                           e2e-engine-openai; fake_llm.py — подставной агрегатор (OpenAI и Anthropic форматы)
-  deploy/                 install.sh, install-service.sh (systemd aidd), install-freellmapi.sh, cleanup.sh, setup-cloudflare.sh
+  deploy/                 install.sh, install-service.sh (systemd aidd), install-freellmapi.sh, cleanup.sh, setup-cloudflare.sh,
+                          install-watchdog.sh, build-desktop.sh (сборка AIDD.exe на сервере)
   API_DEPARTMENT_PLAN.md  подробная документация API-отдела, движка, скриншотов, FreeLLMAPI
 ```
 
@@ -126,7 +139,8 @@ ai-dev-department/
 ```
 cd ai-dev-department/server && python -m pytest -q -p no:cacheprovider        # ~11 минут
 python3 web/tests/fake_llm.py 9200 &
-FRESH=1 web/tests/e2e-server.sh && NODE_PATH=$(npm root -g) ADMIN_PASSWORD=adminpass123 node web/tests/e2e-chat.mjs
+FRESH=1 web/tests/e2e-server.sh && NODE_PATH=$(npm root -g) ADMIN_PASSWORD=adminpass123 node web/tests/e2e-ui.mjs    # основной клиент: ПК + телефон
+FRESH=1 web/tests/e2e-server.sh && NODE_PATH=$(npm root -g) ADMIN_PASSWORD=adminpass123 node web/tests/e2e-chat.mjs  # классический (/classic)
 FRESH=1 ENGINE=claude_code web/tests/e2e-server.sh && ... node web/tests/e2e-engine.mjs   # и e2e-engine-openai.mjs
 ```
 В тестах движок по умолчанию `native`, браузерная часть включена только с фейковым Camoufox.

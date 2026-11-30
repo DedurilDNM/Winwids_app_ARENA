@@ -1,0 +1,23 @@
+/* Маскот: размер задаётся --m-h (высота), ширина — по холсту 18×16 */
+.mascot { display: inline-block; flex: none; height: var(--m-h, 48px); width: calc(var(--m-h, 48px) * 18 / 16); line-height: 0; }
+.mascot svg { display: block; width: 100%; height: 100%; overflow: hidden; }
+.mascot .m-strip { display: none; }
+.mascot--idle .m-strip--idle,
+.mascot--typing .m-strip--typing,
+.mascot--thinking .m-strip--thinking,
+.mascot--done .m-strip--done,
+.mascot--error .m-strip--error { display: inline; }
+
+.mascot .mb { fill: var(--mascot); }
+.mascot .ms { fill: var(--mascot-shade); }
+.mascot .mh { fill: var(--mascot-hi); }
+.mascot .mk { fill: var(--mascot-kb); }
+.mascot .my { fill: var(--mascot-key); }
+.mascot .mY { fill: var(--mascot-hi); }
+.mascot .md { fill: var(--separator); }
+.mascot .mD { fill: var(--mascot-hi); }
+
+/* Без анимации — статичный первый кадр каждого состояния */
+@media (prefers-reduced-motion: reduce) {
+  .mascot .m-strip { animation: none !important; }
+}

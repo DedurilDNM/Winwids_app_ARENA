@@ -146,6 +146,11 @@ class GitHubConnector:
                  "default_branch": r.get("default_branch") or "main",
                  "can_push": bool((r.get("permissions") or {}).get("push"))} for r in data or []]
 
+    async def list_branches(self, repo: str) -> list[str]:
+        """Branch names of a repository (the first 100)."""
+        data = await self._get_json(f"/repos/{repo}/branches", params={"per_page": 100})
+        return [b["name"] for b in data or [] if b.get("name")]
+
     async def get_repo(self, repo: str) -> dict:
         """Repository metadata incl. default_branch and permissions.push."""
         return (await self._call("GET", f"/repos/{repo}")).json()

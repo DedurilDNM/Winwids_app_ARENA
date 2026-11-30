@@ -168,6 +168,25 @@ async def repo_check(
     )
 
 
+@router.get("/branches")
+async def list_branches(repo: Annotated[str, Query(min_length=3, max_length=300)],
+                        current_user: Annotated[User, Depends(get_current_user)],
+                        db: Annotated[AsyncSession, Depends(get_db)]) -> list[str]:
+    """Branches of a repository (to start a chat from a branch other than the default one)."""
+    import re
+
+    repo = repo.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "repo: «owner/name»")
+    token = await user_token(db, current_user.id)
+    if not token:
+        raise HTTPException(status.HTTP_409_CONFLICT, "GitHub is not connected")
+    try:
+        return await connector_for(token).list_branches(repo)
+    except GitHubError as exc:
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from None
+
+
 @router.get("/repos")
 async def list_repos(current_user: Annotated[User, Depends(get_current_user)],
                      db: Annotated[AsyncSession, Depends(get_db)]) -> list[dict]:

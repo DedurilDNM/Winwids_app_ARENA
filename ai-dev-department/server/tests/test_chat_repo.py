@@ -181,3 +181,43 @@ def test_screenshots_are_never_committed(tmp_path):
     assert done and done["files"] == 1
     tracked = subprocess.run(["git", "ls-files"], cwd=ws, capture_output=True, text=True).stdout.split()
     assert tracked == ["page.html"]
+
+
+def test_branches_a_base_branch_and_the_list_for_the_new_client(api):
+    """The new client: branches to start from, a chat from a chosen branch, the repository
+    in the chat list (the sidebar groups by it) and every file the department showed."""
+    client, fake, remote = api
+    assert client.get("/api/github/branches", params={"repo": "octo/website"}).status_code == 409  # not connected
+    client.put("/api/github", json={"token": TOKEN})
+    assert client.get("/api/github/branches", params={"repo": "octo/website"}).json() == ["main"]
+    assert client.get("/api/github/branches", params={"repo": "not a repo"}).status_code == 400
+
+    bad = client.post("/api/chats", json={"prompt": "x", "repo": "octo/website", "base_branch": "nope"})
+    assert bad.status_code == 400 and "nope" in bad.json()["detail"]
+    assert client.post("/api/chats", json={"prompt": "x", "repo": "octo/website", "base_branch": "../x"}).status_code == 400
+    r = client.post("/api/chats", json={"prompt": "say hello", "mode": "single", "repo": "octo/website", "base_branch": "main"})
+    assert r.status_code == 201, r.text
+    chat = _idle(client, r.json()["id"])
+    assert chat["base_branch"] == "main" and chat["turns"][0]["status"] == "done"
+    listed = {c["id"]: c for c in client.get("/api/chats").json()}
+    assert listed[chat["id"]]["repo"] == "octo/website"
+    plain = client.post("/api/chats", json={"prompt": "just answer", "mode": "single"}).json()["id"]
+    _idle(client, plain)
+    assert client.get("/api/chats").json()[0]["repo"] is None
+
+    # artifacts: one entry per file of a chat, newest first, only the user's own chats
+    from app.db import SessionLocal
+    from app.models import AgentRun, AgentRunEvent
+    import asyncio
+
+    async def show(chat_id, path, kind):
+        async with SessionLocal() as db:
+            run = (await db.execute(__import__("sqlalchemy").select(AgentRun).where(AgentRun.chat_id == chat_id))).scalars().first()
+            db.add(AgentRunEvent(run_id=run.id, agent_id="lead", type="attachment", data={"path": path, "kind": kind, "size": 10}))
+            await db.commit()
+    asyncio.run(show(chat["id"], "page.html", "html"))
+    asyncio.run(show(chat["id"], "page.html", "html"))  # shown twice: one entry
+    asyncio.run(show(plain, "out/report.xlsx", "sheet"))
+    arts = client.get("/api/chats/artifacts").json()
+    assert [(a["chat_id"], a["path"], a["kind"]) for a in arts] == [(plain, "out/report.xlsx", "sheet"), (chat["id"], "page.html", "html")]
+    assert arts[1]["chat_title"] == chat["title"]

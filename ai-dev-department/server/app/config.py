@@ -314,7 +314,9 @@ class Settings(BaseSettings):
     ENVIRONMENT: str = "development"
 
     # --- Web client (served by this API at /app/) ---
-    WEB_ROOT: Path = SERVER_ROOT.parent / "web"
+    WEB_ROOT: Path = SERVER_ROOT.parent / "web"  # the classic client, at /classic/
+    UI_ROOT: Path = SERVER_ROOT.parent / "ui"  # the main client (desktop design, phone layout), at /app/
+    DOWNLOADS_ROOT: Path = SERVER_ROOT / "data" / "downloads"  # the desktop app builds (deploy/build-desktop.sh)
 
     @field_validator("DATABASE_URL", mode="before")
     @classmethod

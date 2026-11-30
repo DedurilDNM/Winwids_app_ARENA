@@ -21,7 +21,7 @@ function watch(page) {
   });
 }
 async function login(page) {
-  await page.goto(`${BASE}/app/`);
+  await page.goto(`${BASE}/classic/`);
   await page.fill("input[name=email]", "admin@local");
   await page.fill("input[name=password]", process.env.ADMIN_PASSWORD);
   await page.click("button[type=submit]");

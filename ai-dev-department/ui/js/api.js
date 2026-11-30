@@ -1,0 +1,206 @@
+// API client for the AIDD server (same origin).
+//
+// Tokens: the access token lives only in memory; the refresh token is kept in
+// localStorage («remember me») or sessionStorage and is exchanged for a new pair
+// on page load and whenever a request returns 401.
+
+import { t } from "./i18n.js";
+
+const REFRESH_KEY = "aidd.refresh";
+
+export class ApiError extends Error {
+  constructor(status, detail) {
+    super(detail || `HTTP ${status}`);
+    this.status = status; // 0 = network error
+    this.detail = detail;
+  }
+}
+
+function formatDetail(detail) {
+  if (detail == null) return null;
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    return detail.map((d) => {
+      if (d && typeof d === "object") {
+        const loc = (d.loc || []).filter((x) => x !== "body").join(".");
+        return loc ? `${loc}: ${d.msg}` : d.msg;
+      }
+      return String(d);
+    }).join("; ");
+  }
+  return JSON.stringify(detail);
+}
+
+function store(kind) {
+  try {
+    const s = kind === "local" ? window.localStorage : window.sessionStorage;
+    s.setItem("__aidd", "1");
+    s.removeItem("__aidd");
+    return s;
+  } catch {
+    return null;
+  }
+}
+
+let accessToken = null;
+let refreshInFlight = null;
+const listeners = new Set();
+
+export const auth = {
+  get loggedIn() { return Boolean(accessToken); },
+  onLogout(fn) { listeners.add(fn); },
+  refreshToken() { return store("session")?.getItem(REFRESH_KEY) || store("local")?.getItem(REFRESH_KEY) || null; },
+  save(data, remember) {
+    accessToken = data.access_token;
+    const keep = remember ?? Boolean(store("local")?.getItem(REFRESH_KEY));
+    store("local")?.removeItem(REFRESH_KEY);
+    store("session")?.removeItem(REFRESH_KEY);
+    store(keep ? "local" : "session")?.setItem(REFRESH_KEY, data.refresh_token);
+  },
+  clear() {
+    accessToken = null;
+    store("local")?.removeItem(REFRESH_KEY);
+    store("session")?.removeItem(REFRESH_KEY);
+  },
+  logout() {
+    this.clear();
+    listeners.forEach((fn) => fn());
+  },
+};
+
+async function send(method, path, body, token) {
+  const headers = {};
+  const form = typeof FormData !== "undefined" && body instanceof FormData;
+  if (body !== undefined && !form) headers["Content-Type"] = "application/json";
+  if (token) headers.Authorization = `Bearer ${token}`;
+  try {
+    return await fetch(path, {
+      method, headers, cache: "no-store",
+      body: body === undefined ? undefined : form ? body : JSON.stringify(body),
+    });
+  } catch {
+    throw new ApiError(0, t("Нет связи с сервером"));
+  }
+}
+
+async function readError(res) {
+  let detail = null;
+  try {
+    const data = await res.json();
+    detail = formatDetail(data && typeof data === "object" && "detail" in data ? data.detail : data);
+  } catch {
+    detail = null;
+  }
+  if (res.status === 429) detail = t("Слишком много попыток, подождите минуту");
+  return new ApiError(res.status, detail || t("Ошибка сервера (HTTP {n})", { n: res.status }));
+}
+
+/** Exchange the stored refresh token for a new pair. Concurrent callers share one request. */
+export function refreshSession() {
+  const rt = auth.refreshToken();
+  if (!rt) return Promise.resolve(false);
+  if (!refreshInFlight) {
+    refreshInFlight = (async () => {
+      try {
+        const res = await send("POST", "/api/auth/refresh", { refresh_token: rt });
+        if (!res.ok) {
+          if (res.status === 401) auth.clear();
+          return false;
+        }
+        auth.save(await res.json());
+        return true;
+      } catch {
+        return false; // network error: keep the refresh token for a later retry
+      } finally {
+        refreshInFlight = null;
+      }
+    })();
+  }
+  return refreshInFlight;
+}
+
+export async function request(method, path, body, { authRequired = true, raw = false } = {}) {
+  let res = await send(method, path, body, authRequired ? accessToken : null);
+  if (authRequired && res.status === 401) {
+    if (await refreshSession()) {
+      res = await send(method, path, body, accessToken);
+    } else {
+      auth.logout();
+      throw new ApiError(401, t("Сессия истекла, войдите снова"));
+    }
+  }
+  if (!res.ok) throw await readError(res);
+  if (raw) return res;
+  if (res.status === 204) return null;
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+
+function withFiles(data, files) {
+  if (!files || !files.length) return data;
+  const form = new FormData();
+  for (const [k, v] of Object.entries(data)) if (v !== null && v !== undefined) form.append(k, v);
+  for (const f of files) form.append("files", f, f.name);
+  return form;
+}
+
+const q = encodeURIComponent;
+
+export const api = {
+  async login(email, password, remember) {
+    const data = await request("POST", "/api/auth/login", { email, password }, { authRequired: false });
+    auth.save(data, remember);
+    return data;
+  },
+  async register(email, password, inviteCode, remember) {
+    const data = await request("POST", "/api/auth/register", { email, password, invite_code: inviteCode }, { authRequired: false });
+    auth.save(data, remember);
+    return data;
+  },
+  me: () => request("GET", "/api/auth/me"),
+
+  githubStatus: () => request("GET", "/api/github"),
+  githubConnect: (token) => request("PUT", "/api/github", { token }),
+  githubDisconnect: () => request("DELETE", "/api/github"),
+  githubRepos: () => request("GET", "/api/github/repos"),
+  githubBranches: (repo) => request("GET", `/api/github/branches?repo=${q(repo)}`),
+  githubRepoCheck: (repo) => request("GET", `/api/github/repo-check?repo=${q(repo)}`),
+
+  listChats: () => request("GET", "/api/chats"),
+  listArtifacts: () => request("GET", "/api/chats/artifacts"),
+  createChat: (data, files) => request("POST", "/api/chats", withFiles(data, files)),
+  getChat: (id) => request("GET", `/api/chats/${id}`),
+  sendChatMessage: (id, data, files) => request("POST", `/api/chats/${id}/messages`, withFiles(data, files)),
+  chatFileBlob: async (id, path) => (await request("GET", `/api/chats/${id}/file?path=${q(path)}`, undefined, { raw: true })).blob(),
+  chatPreview: (id, path) => request("GET", `/api/chats/${id}/preview?path=${q(path)}`),
+  chatLink: async (id, path) => (await request("POST", `/api/chats/${id}/link`, { path })).url,
+  openChatPr: (id) => request("POST", `/api/chats/${id}/pr`),
+  stopChat: (id) => request("POST", `/api/chats/${id}/stop`),
+  renameChat: (id, title) => request("PATCH", `/api/chats/${id}`, { title }),
+  deleteChat: (id) => request("DELETE", `/api/chats/${id}`),
+  chatEvents: (id, after) => request("GET", `/api/chats/${id}/events?after=${after || 0}`),
+  chatChanges: (id, run) => request("GET", `/api/chats/${id}/changes${run ? `?run=${run}` : ""}`),
+  chatDiff: async (id, path, run) => (await request("GET", `/api/chats/${id}/diff?path=${q(path)}${run ? `&run=${run}` : ""}`, undefined, { raw: true })).text(),
+  chatArchive: async (id) => (await request("GET", `/api/chats/${id}/archive`, undefined, { raw: true })).blob(),
+
+  providers: () => request("GET", "/api/keys/providers"),
+  listKeys: () => request("GET", "/api/keys"),
+  addKey: (data) => request("POST", "/api/keys", data),
+  updateKey: (id, data) => request("PATCH", `/api/keys/${id}`, data),
+  deleteKey: (id) => request("DELETE", `/api/keys/${id}`),
+  checkKey: (id) => request("POST", `/api/keys/${id}/check`),
+  allModels: () => request("GET", "/api/keys/models/all"),
+  getEngine: () => request("GET", "/api/engine"),
+  setEngine: (engine) => request("PUT", "/api/engine", { engine }),
+  listRoles: () => request("GET", "/api/agent-roles"),
+  saveRole: (role, data) => request("PUT", `/api/agent-roles/${q(role)}`, data),
+  resetRole: (role) => request("DELETE", `/api/agent-roles/${q(role)}`),
+  autoRoles: (check = true) => request("POST", "/api/agent-roles/auto", { check }),
+  autoRolesStatus: () => request("GET", "/api/agent-roles/auto"),
+  listSkills: () => request("GET", "/api/skills"),
+  getSkill: (name) => request("GET", `/api/skills/${q(name)}`),
+  addSkillFile: (file) => { const f = new FormData(); f.append("file", file); return request("POST", "/api/skills", f); },
+  importSkill: (url) => request("POST", "/api/skills/import", { url }),
+  deleteSkill: (name) => request("DELETE", `/api/skills/${q(name)}`),
+  downloads: () => request("GET", "/api/downloads", undefined, { authRequired: false }),
+};

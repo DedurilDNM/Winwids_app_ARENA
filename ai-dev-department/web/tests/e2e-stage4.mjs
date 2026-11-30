@@ -31,7 +31,7 @@ const browser = await chromium.launch();
 const page = await (await browser.newContext({ viewport: { width: 1366, height: 900 } })).newPage();
 page.on("pageerror", (e) => problems.push(`pageerror: ${e.message}`));
 page.on("console", (m) => m.type() === "error" && m.location().url.startsWith(BASE) && problems.push(`console: ${m.text()}`));
-await page.goto(`${BASE}/app/#/projects`);
+await page.goto(`${BASE}/classic/#/projects`);
 await page.fill("input[name=email]", "admin@local");
 await page.fill("input[name=password]", process.env.ADMIN_PASSWORD);
 await page.click("button[type=submit]");
@@ -83,7 +83,7 @@ const projectUrl = page.url();
 // ---- phone: list + project screen
 const m = await (await browser.newContext({ ...devices["Pixel 7"] })).newPage();
 m.on("pageerror", (e) => problems.push(`phone pageerror: ${e.message}`));
-await m.goto(`${BASE}/app/#/projects`);
+await m.goto(`${BASE}/classic/#/projects`);
 await m.fill("input[name=email]", "admin@local");
 await m.fill("input[name=password]", process.env.ADMIN_PASSWORD);
 await m.click("button[type=submit]");

@@ -18,7 +18,7 @@ const errors = [];
 const logUrl = LLM.replace(/\/v1$/, "") + "/anthropic-log";
 const firstCall = (await (await fetch(logUrl)).json()).requests.length;  // the fake may have served other tests
 page.on("pageerror", (e) => errors.push(e.message));
-await page.goto(`${BASE}/app/`);
+await page.goto(`${BASE}/classic/`);
 await page.fill("input[name=email]", "admin@local");
 await page.fill("input[name=password]", process.env.ADMIN_PASSWORD);
 await page.click("button[type=submit]");

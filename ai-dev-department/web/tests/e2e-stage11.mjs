@@ -36,7 +36,7 @@ const browser = await chromium.launch();
 const page = await (await browser.newContext({ viewport: { width: 1366, height: 900 } })).newPage();
 const errors = [];
 page.on("pageerror", (e) => errors.push(e.message));
-await page.goto(`${BASE}/app/#/accounts`);
+await page.goto(`${BASE}/classic/#/accounts`);
 await page.fill("input[name=email]", "admin@local");
 await page.fill("input[name=password]", process.env.ADMIN_PASSWORD);
 await page.click("button[type=submit]");
@@ -59,7 +59,7 @@ await page.waitForFunction((id) => /Калибровка: ✓/.test(document.que
 console.log("✓ the account card shows «Калибровка: ✓»");
 
 // 2. start the project: preflight calibrates the coder by itself, then the run completes
-await page.goto(`${BASE}/app/#/projects/${project.id}`);
+await page.goto(`${BASE}/classic/#/projects/${project.id}`);
 await page.waitForSelector("[data-testid=live].on");
 await page.click("button:has-text('Запустить')");
 let pulseSeen = false;

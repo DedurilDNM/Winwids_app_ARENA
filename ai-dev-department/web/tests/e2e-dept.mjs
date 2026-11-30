@@ -28,14 +28,14 @@ const browser = await chromium.launch();
 const page = await (await browser.newContext({ viewport: { width: 1366, height: 900 } })).newPage();
 const errors = [];
 page.on("pageerror", (e) => errors.push(e.message));
-await page.goto(`${BASE}/app/#/department/keys`);
+await page.goto(`${BASE}/classic/#/department/keys`);
 await page.fill("input[name=email]", "admin@local");
 await page.fill("input[name=password]", process.env.ADMIN_PASSWORD);
 await page.click("button[type=submit]");
 await page.waitForSelector("[data-testid=key-summary]");
 
 async function addKey(secret, label) {
-  await page.goto(`${BASE}/app/#/department/keys`);
+  await page.goto(`${BASE}/classic/#/department/keys`);
   await page.waitForSelector("[data-testid=key-summary]");
   await page.getByRole("button", { name: "Ключ в котёл" }).first().click();
   await page.selectOption("[data-testid=key-provider]", "custom");
@@ -48,7 +48,7 @@ async function addKey(secret, label) {
 await addKey("sk-good-2222", "Рабочий");
 
 // roles: chosen automatically - the strongest working model leads, the rest by strength
-await page.goto(`${BASE}/app/#/department/roles`);
+await page.goto(`${BASE}/classic/#/department/roles`);
 await page.waitForSelector("[data-testid=role]");
 await page.click("[data-testid=auto-roles]");
 await page.waitForSelector("[data-testid=auto-result] table", { timeout: 60000 });
@@ -65,7 +65,7 @@ await addKey("sk-limited-1111", "Лимитный");
 assert.equal(await page.locator("[data-testid=key]").count(), 2);
 
 // the run
-await page.goto(`${BASE}/app/#/department/runs`);
+await page.goto(`${BASE}/classic/#/department/runs`);
 await page.fill("[data-testid=run-prompt]", "Сделай hello.py и проверь запуск");
 await page.click("[data-testid=run-start]");
 await page.waitForSelector("[data-testid=agents] [data-testid=agent]");
@@ -88,15 +88,15 @@ assert.equal(keys.find((k) => k.tail === "1111").status, "limited");
 
 // the key pool and the run on a phone
 const phone = await (await browser.newContext({ ...devices["iPhone 13"] })).newPage();
-await phone.goto(`${BASE}/app/`);
+await phone.goto(`${BASE}/classic/`);
 await phone.fill("input[name=email]", "admin@local");
 await phone.fill("input[name=password]", process.env.ADMIN_PASSWORD);
 await phone.click("button[type=submit]");
-await phone.goto(`${BASE}/app/#/department/runs/${run.id}`);
+await phone.goto(`${BASE}/classic/#/department/runs/${run.id}`);
 await phone.waitForSelector("[data-testid=agent]");
 assert.ok(!(await phone.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)), "no sideways scroll");
 if (SHOTS) await phone.screenshot({ path: `${SHOTS}/dept-run-phone.png` });
-await phone.goto(`${BASE}/app/#/department/keys`);
+await phone.goto(`${BASE}/classic/#/department/keys`);
 await phone.waitForSelector("[data-testid=key]");
 if (SHOTS) await phone.screenshot({ path: `${SHOTS}/dept-keys-phone.png`, fullPage: true });
 

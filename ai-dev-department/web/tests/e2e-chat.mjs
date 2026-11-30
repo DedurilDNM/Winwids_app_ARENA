@@ -17,7 +17,7 @@ const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, d
 const page = await ctx.newPage();
 const errors = [];
 page.on("pageerror", (e) => errors.push(e.message));
-await page.goto(`${BASE}/app/`);
+await page.goto(`${BASE}/classic/`);
 await page.fill("input[name=email]", "admin@local");
 await page.fill("input[name=password]", process.env.ADMIN_PASSWORD);
 await page.click("button[type=submit]");
@@ -128,7 +128,7 @@ if (SHOTS) {
 }
 
 // a chat on a GitHub repository: the department works in a clone, commits, a pull request
-await page.goto(`${BASE}/app/#/settings/github`);
+await page.goto(`${BASE}/classic/#/settings/github`);
 await page.fill("input[type=password], input[name=token]", "ghp_test_token_1234567890");
 await page.getByRole("button", { name: /Подключить|Сохранить/ }).first().click();
 await page.waitForSelector("text=octo", { timeout: 15000 });
@@ -151,13 +151,13 @@ await page.evaluate(() => { try { localStorage.removeItem("aidd.chat.repo"); } c
 
 // settings pages render in the new shell
 for (const tab of ["models", "skills", "accounts", "github", "profile"]) {
-  await page.goto(`${BASE}/app/#/settings/${tab}`);
+  await page.goto(`${BASE}/classic/#/settings/${tab}`);
   await page.waitForSelector(".set-body");
 }
 
 // the phone
 const phone = await (await browser.newContext({ ...devices["iPhone 13"] })).newPage();
-await phone.goto(`${BASE}/app/`);
+await phone.goto(`${BASE}/classic/`);
 await phone.fill("input[name=email]", "admin@local");
 await phone.fill("input[name=password]", process.env.ADMIN_PASSWORD);
 await phone.click("button[type=submit]");

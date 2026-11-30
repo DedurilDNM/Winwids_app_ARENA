@@ -20,7 +20,7 @@ for (const [label, opts] of [["desktop", { viewport: { width: 1280, height: 860 
   const page = await (await browser.newContext(opts)).newPage();
   page.on("pageerror", (e) => problems.push(`${label} pageerror: ${e.message}`));
   page.on("console", (m) => m.type() === "error" && !/status of 400/.test(m.text()) && problems.push(`${label} console: ${m.text()}`));
-  await page.goto(`${BASE}/app/#/github`);
+  await page.goto(`${BASE}/classic/#/github`);
   await page.fill("input[name=email]", "admin@local");
   await page.fill("input[name=password]", process.env.ADMIN_PASSWORD);
   await page.click("button[type=submit]");

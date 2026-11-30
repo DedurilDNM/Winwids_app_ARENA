@@ -26,6 +26,7 @@ const page = await ctx.newPage();
 watch(page);
 await page.goto(`${BASE}/`);
 assert.match(page.url(), /\/app\/$/, "root redirects to /app/");
+await page.goto(`${BASE}/classic/`); // this stage checks the classic client
 await page.waitForSelector("input[name=email]");
 
 await login(page, "admin@local", "wrong-password");
@@ -61,7 +62,7 @@ console.log("✓ logout clears session");
 const mctx = await browser.newContext({ ...devices["Pixel 7"] });
 const m = await mctx.newPage();
 watch(m);
-await m.goto(`${BASE}/app/`);
+await m.goto(`${BASE}/classic/`);
 await m.click("button[role=tab]:has-text('Регистрация')");
 const newEmail = `user${Date.now()}@example.com`;
 await m.fill("input[name=email]", newEmail);
@@ -85,7 +86,7 @@ if (SHOTS) {
   await m.screenshot({ path: `${SHOTS}/mobile-accounts.png` });
 }
 
-const manifest = await (await m.request.get(`${BASE}/app/manifest.webmanifest`)).json();
+const manifest = await (await m.request.get(`${BASE}/classic/manifest.webmanifest`)).json();
 assert.equal(manifest.display, "standalone");
 const swState = await m.evaluate(async () => (await navigator.serviceWorker.getRegistration())?.active ? "active" : "none");
 console.log(`✓ PWA manifest ok, service worker: ${swState}`);

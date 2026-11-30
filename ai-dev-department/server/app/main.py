@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -90,20 +90,24 @@ def _novnc_origin() -> str:
 
 
 class WebSecurityHeadersMiddleware(BaseHTTPMiddleware):
-    """Security headers for the web client (/app/*).
+    """Security headers for the web clients (/app/* - the main one, /classic/* - the old one).
 
-    - CSP: only same-origin scripts/styles (no inline code), API/WebSocket on
-      the same origin, and the noVNC origin allowed as an iframe source.
+    - CSP: only same-origin scripts (no inline code), API/WebSocket on the same origin,
+      the noVNC origin allowed as an iframe source (classic client). The main client sets
+      inline styles (the mascot's frame animations), never inline scripts.
     - Referrer-Policy no-referrer: the noVNC iframe URL carries a VNC token.
     """
 
     async def dispatch(self, request: Request, call_next):  # type: ignore[override]
         response = await call_next(request)
-        if request.url.path.startswith("/app"):
+        path = request.url.path
+        main_ui = path == "/app" or path.startswith("/app/")
+        if main_ui or path.startswith("/classic"):
             frame_src = " ".join(x for x in ("'self'", _novnc_origin()) if x)
+            styles = "style-src 'self' 'unsafe-inline'; font-src 'self'; " if main_ui else (
+                "style-src 'self' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; ")
             response.headers["Content-Security-Policy"] = (
-                "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; "
-                "font-src 'self' https://fonts.gstatic.com; "
+                f"default-src 'self'; script-src 'self'; {styles}"
                 "img-src 'self' data: blob:; connect-src 'self' ws: wss:; "
                 f"frame-src {frame_src}; frame-ancestors 'self'; base-uri 'self'; "
                 "form-action 'self'; object-src 'none'"
@@ -325,12 +329,41 @@ async def app_no_slash() -> RedirectResponse:
     return RedirectResponse("/app/", status_code=307)
 
 
+@app.get("/classic", include_in_schema=False)
+async def classic_no_slash() -> RedirectResponse:
+    return RedirectResponse("/classic/", status_code=307)
+
+
+@app.get("/download/{name}", include_in_schema=False)
+async def download_build(name: str):
+    """The desktop app (built on this server by deploy/build-desktop.sh), e.g. AIDD-Windows.zip."""
+    from fastapi.responses import FileResponse
+
+    root = settings.DOWNLOADS_ROOT.resolve()
+    target = (root / name).resolve()
+    if target.parent != root or not target.is_file() or target.suffix not in (".zip", ".exe", ".dmg", ".AppImage"):
+        raise HTTPException(status_code=404, detail="Not built yet: run deploy/build-desktop.sh on the server")
+    return FileResponse(target, filename=target.name, media_type="application/octet-stream")
+
+
+@app.get("/api/downloads", tags=["meta"])
+async def list_downloads() -> list[dict]:
+    """Which desktop builds this server has (the settings page offers them)."""
+    root = settings.DOWNLOADS_ROOT
+    if not root.is_dir():
+        return []
+    return [{"name": f.name, "size": f.stat().st_size, "url": f"/download/{f.name}"}
+            for f in sorted(root.iterdir())
+            if f.is_file() and ".tmp." not in f.name and f.suffix in (".zip", ".exe", ".dmg", ".AppImage")]
+
+
 class VersionedStatic(StaticFiles):
-    """The web client with a version in every code address (app.js?v=<build>, and each
-    import inside the modules): a new build has new addresses, so no cache on the way
+    """A web client with a version in every code address (js/app.js?v=<build>, each stylesheet
+    and each import inside the modules): a new build has new addresses, so no cache on the way
     (the browser, a CDN such as Cloudflare) can serve old code after an update."""
 
     _IMPORT = re.compile(r'(from\s+|import\s*\(\s*)"(\.{1,2}/[^"?]+\.js)"')
+    _ASSET = re.compile(r'((?:src|href)=")((?!https?:|/)[\w./-]+\.(?:js|css))"')
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -345,8 +378,7 @@ class VersionedStatic(StaticFiles):
     def rewrite(self, text: str, kind: str) -> str:
         v = self.build
         if kind == ".html":
-            return text.replace('src="js/app.js"', f'src="js/app.js?v={v}"').replace(
-                'href="css/app.css"', f'href="css/app.css?v={v}"')
+            return self._ASSET.sub(lambda m: f'{m.group(1)}{m.group(2)}?v={v}"', text)
         return self._IMPORT.sub(lambda m: f'{m.group(1)}"{m.group(2)}?v={v}"', text)
 
     async def get_response(self, path, scope):
@@ -362,16 +394,18 @@ class VersionedStatic(StaticFiles):
         return Response(body, media_type=f"{media}; charset=utf-8")
 
 
-if settings.WEB_ROOT.is_dir():
-    app.mount("/app", VersionedStatic(directory=settings.WEB_ROOT, html=True), name="web")
+if settings.UI_ROOT.is_dir():
+    app.mount("/app", VersionedStatic(directory=settings.UI_ROOT, html=True), name="ui")
 else:  # pragma: no cover - server-only deployments
-    logger.warning("Web client not found at %s; /app is disabled", settings.WEB_ROOT)
+    logger.warning("Web client not found at %s; /app is disabled", settings.UI_ROOT)
+if settings.WEB_ROOT.is_dir():
+    app.mount("/classic", VersionedStatic(directory=settings.WEB_ROOT, html=True), name="web")
 
 
 @app.get("/", tags=["meta"], response_model=None)
 async def root(request: Request):
     # Browsers opening the bare domain land in the web app; API clients get JSON.
-    if "text/html" in request.headers.get("accept", "") and settings.WEB_ROOT.is_dir():
+    if "text/html" in request.headers.get("accept", "") and settings.UI_ROOT.is_dir():
         return RedirectResponse("/app/", status_code=307)
     return {
         "service": "AI Dev Department API",

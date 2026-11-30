@@ -85,6 +85,8 @@ class FakeGitHub:
         if rest == "" and m == "GET":
             return httpx.Response(200, json={"full_name": self.repo, "default_branch": "main",
                                              "private": True, "permissions": {"push": self.can_push}})
+        if rest == "/branches" and m == "GET":
+            return httpx.Response(200, json=[{"name": n, "commit": {"sha": s}} for n, s in self.refs.items()])
         if (mm := re.fullmatch(r"/git/ref/heads/(.+)", rest)) and m == "GET":
             if not self.refs:
                 return httpx.Response(409, json={"message": "Git Repository is empty."})

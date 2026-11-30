@@ -1,7 +1,8 @@
 """Chats with the API department.
 
-GET    /api/chats                          -> [{id, title, status, updated_at}]
-POST   /api/chats                          {prompt, mode?, model?} -> the chat; its first turn starts
+GET    /api/chats                          -> [{id, title, status, updated_at, repo}]
+GET    /api/chats/artifacts                -> files shown in every chat (newest first)
+POST   /api/chats                          {prompt, mode?, model?, effort?, repo?, base_branch?} -> the chat; its first turn starts
 GET    /api/chats/{id}                     -> chat + turns (prompt, status, result, agents, todos, changes)
 POST   /api/chats/{id}/messages            {prompt, mode?, model?} -> a new turn (the department sees the chat)
 POST   /api/chats/{id}/stop
@@ -48,6 +49,7 @@ class MessageIn(BaseModel):
     model: str | None = Field(default=None, max_length=240)
     effort: str | None = Field(default=None, max_length=16)  # auto | low | medium | high | xhigh | max
     repo: str | None = Field(default=None, max_length=300)  # a new chat only: work in this GitHub repository
+    base_branch: str | None = Field(default=None, max_length=255)  # ... starting from this branch (default: the repo's)
 
 
 class ChatPatch(BaseModel):
@@ -100,7 +102,8 @@ async def _read_message(request: Request) -> tuple[MessageIn, list[tuple[str, by
             body = MessageIn(prompt=str(form.get("prompt") or ""), mode=str(form.get("mode") or "department"),
                              model=(str(form.get("model")) if form.get("model") else None),
                              effort=(str(form.get("effort")) if form.get("effort") else None),
-                             repo=(str(form.get("repo")) if form.get("repo") else None))
+                             repo=(str(form.get("repo")) if form.get("repo") else None),
+                             base_branch=(str(form.get("base_branch")) if form.get("base_branch") else None))
         except Exception:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "prompt is required") from None
         return body, files
@@ -172,8 +175,35 @@ async def list_chats(user: Annotated[User, Depends(get_current_user)],
     for c in chats:
         last = (await db.execute(select(AgentRun).where(AgentRun.chat_id == c.id)
                                  .order_by(AgentRun.id.desc()).limit(1))).scalar()
-        out.append({"id": c.id, "title": c.title, "updated_at": _iso(c.updated_at),
+        out.append({"id": c.id, "title": c.title, "updated_at": _iso(c.updated_at), "repo": c.repo,
                     "status": _chat_status([last] if last else [])})
+    return out
+
+
+@router.get("/artifacts")
+async def list_artifacts(user: Annotated[User, Depends(get_current_user)],
+                         db: Annotated[AsyncSession, Depends(get_db)],
+                         limit: Annotated[int, Query(ge=1, le=500)] = 200) -> list[dict]:
+    """Every file the department showed in the user's chats (prototypes, images, documents,
+    tables), newest first, one entry per file of a chat."""
+    rows = (await db.execute(
+        select(AgentRunEvent, Chat.id, Chat.title)
+        .join(AgentRun, AgentRun.id == AgentRunEvent.run_id)
+        .join(Chat, Chat.id == AgentRun.chat_id)
+        .where(Chat.user_id == user.id, AgentRunEvent.type == "attachment")
+        .order_by(AgentRunEvent.id.desc()).limit(limit * 3))).all()
+    seen: set[tuple[int, str]] = set()
+    out = []
+    for e, chat_id, title in rows:
+        d = e.data or {}
+        path = d.get("path")
+        if not path or (chat_id, path) in seen:
+            continue
+        seen.add((chat_id, path))
+        out.append({"chat_id": chat_id, "chat_title": title, "path": path, "kind": d.get("kind") or "file",
+                    "size": d.get("size") or 0, "caption": d.get("caption") or "", "at": _iso(e.created_at)})
+        if len(out) >= limit:
+            break
     return out
 
 
@@ -182,7 +212,7 @@ async def create_chat(request: Request, user: Annotated[User, Depends(get_curren
                       db: Annotated[AsyncSession, Depends(get_db)]) -> dict:
     body, files = await _read_message(request)
     _check(body)
-    repo_info = await _check_repo(db, user, body.repo) if body.repo else None
+    repo_info = await _check_repo(db, user, body.repo, body.base_branch) if body.repo else None
     title = " ".join(body.prompt.split())[:80] or "Новый чат"
     chat = Chat(user_id=user.id, title=title)
     if repo_info:
@@ -251,7 +281,7 @@ def _ahead(chat: Chat) -> int:
     return repo_mod.ahead(Path(chat.workspace), chat.base_branch or "main")
 
 
-async def _check_repo(db: AsyncSession, user: User, repo: str) -> dict:
+async def _check_repo(db: AsyncSession, user: User, repo: str, base_branch: str | None = None) -> dict:
     import re
 
     from app.api.github import connector_for, user_token
@@ -269,7 +299,18 @@ async def _check_repo(db: AsyncSession, user: User, repo: str) -> dict:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{repo}: {exc}") from None
     if not (info.get("permissions") or {}).get("push"):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{repo}: the token cannot push to this repository")
-    return {"full_name": info.get("full_name") or repo, "default_branch": info.get("default_branch") or "main"}
+    full = info.get("full_name") or repo
+    base = (base_branch or "").strip()
+    if base:
+        if not re.fullmatch(r"[\w./-]+", base) or base.startswith(("-", "/")) or ".." in base:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "base_branch: a branch name")
+        try:
+            exists = await connector_for(token).get_branch_sha(full, base)
+        except GitHubError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{repo}: {exc}") from None
+        if not exists:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, f"{repo}: no branch «{base}»")
+    return {"full_name": full, "default_branch": base or info.get("default_branch") or "main"}
 
 
 @router.post("/{chat_id}/pr")
