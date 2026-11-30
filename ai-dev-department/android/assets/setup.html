@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AIDD</title>
+<link rel="stylesheet" href="setup.css">
+<script src="setup.js" defer></script>
+</head>
+<body>
+<div class="drag"></div>
+<main>
+  <img src="icon.png" alt="" width="56" height="56">
+  <h1>AIDD</h1>
+  <p class="lead" data-t="lead">Укажите адрес вашего сервера AIDD — того, что открывается в браузере.</p>
+  <form>
+    <label for="server" data-t="label">Адрес сервера</label>
+    <input id="server" type="text" autocomplete="url" spellcheck="false" placeholder="https://aidd.example.com" required>
+    <p class="err" role="alert"></p>
+    <button type="submit" data-t="go">Подключиться</button>
+  </form>
+  <p class="note" data-t="note">Сессии, ключи и файлы хранятся на сервере; приложение — только окно к нему.</p>
+</main>
+</body>
+</html>

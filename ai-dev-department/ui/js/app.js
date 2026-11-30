@@ -13,6 +13,7 @@ import { renderLogin } from "./views/login.js";
 const root = document.getElementById("root");
 const S = { me: null, chats: [], cleanup: null, chatTimer: 0, chatListeners: new Set(), collapsed: pref.json("collapsed", {}), lastSettings: "keys" };
 const desktop = window.aiddDesktop || null;
+const shell = desktop || window.aiddAndroid || null; // the desktop or the Android app (both can change the server)
 if (desktop) document.documentElement.classList.add("desktop", `desktop--${desktop.platform || "win32"}`);
 
 // ------------------------------------------------------------------ boot
@@ -171,12 +172,14 @@ function rerender() {
 function userMenu(anchor) {
   openMenu(anchor, mhead(S.me?.email || "")
     + mi({ icon: "settings", label: t("Настройки"), kbd: "Ctrl+,", cmd: "settings", testid: "menu-settings" })
-    + mi({ icon: "globe", label: t("Язык"), sub: "lang", r: esc(lang() === "ru" ? "Русский" : "English"), testid: "menu-lang" }) + sep
+    + mi({ icon: "globe", label: t("Язык"), sub: "lang", r: esc(lang() === "ru" ? "Русский" : "English"), testid: "menu-lang" })
+    + (window.aiddAndroid ? mi({ icon: "server", label: t("Сменить сервер"), cmd: "server" }) : "") + sep
     + mi({ icon: "log-out", label: t("Выйти"), cmd: "logout", testid: "menu-logout" }), {
     placement: "top", align: "start", width: 240, label: t("Меню пользователя"),
     onSelect: (cmd) => {
       if (cmd === "settings") go(`#/settings/${S.lastSettings}`);
       if (cmd === "logout") auth.logout();
+      if (cmd === "server") window.aiddAndroid.changeServer();
     },
     sub: { lang: langSub() },
   });
@@ -187,7 +190,7 @@ function appMenu(anchor) {
     + mi({ icon: "search", label: t("Поиск"), kbd: "Ctrl+K", cmd: "search" })
     + mi({ icon: "settings", label: t("Настройки"), kbd: "Ctrl+,", cmd: "settings" })
     + mi({ icon: "panel-left", label: t("Боковая панель"), cmd: "sidebar" })
-    + (desktop ? sep + mi({ icon: "server", label: t("Сменить сервер"), cmd: "server" }) : "")
+    + (shell ? sep + mi({ icon: "server", label: t("Сменить сервер"), cmd: "server" }) : "")
     + sep + mi({ icon: "log-out", label: t("Выйти"), cmd: "logout" }), {
     placement: "bottom", align: "start", width: 240, label: t("Меню приложения"),
     onSelect: (c) => {
@@ -195,7 +198,7 @@ function appMenu(anchor) {
       if (c === "search") go("#/search");
       if (c === "settings") go(`#/settings/${S.lastSettings}`);
       if (c === "sidebar") toggleSidebar();
-      if (c === "server") desktop.changeServer();
+      if (c === "server") shell.changeServer();
       if (c === "logout") auth.logout();
     },
   });

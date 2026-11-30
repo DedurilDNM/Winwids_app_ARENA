@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AiddTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#ff181818</item>
+        <item name="android:colorBackground">#ff181818</item>
+        <item name="android:statusBarColor">#ff181818</item>
+        <item name="android:navigationBarColor">#ff181818</item>
+        <item name="android:colorAccent">#ff6aa4e8</item>
+    </style>
+</resources>

@@ -341,9 +341,10 @@ async def download_build(name: str):
 
     root = settings.DOWNLOADS_ROOT.resolve()
     target = (root / name).resolve()
-    if target.parent != root or not target.is_file() or target.suffix not in (".zip", ".exe", ".dmg", ".AppImage"):
+    if target.parent != root or not target.is_file() or target.suffix not in (".zip", ".exe", ".dmg", ".AppImage", ".apk"):
         raise HTTPException(status_code=404, detail="Not built yet: run deploy/build-desktop.sh on the server")
-    return FileResponse(target, filename=target.name, media_type="application/octet-stream")
+    media = "application/vnd.android.package-archive" if target.suffix == ".apk" else "application/octet-stream"
+    return FileResponse(target, filename=target.name, media_type=media)
 
 
 @app.get("/api/downloads", tags=["meta"])
@@ -354,7 +355,7 @@ async def list_downloads() -> list[dict]:
         return []
     return [{"name": f.name, "size": f.stat().st_size, "url": f"/download/{f.name}"}
             for f in sorted(root.iterdir())
-            if f.is_file() and ".tmp." not in f.name and f.suffix in (".zip", ".exe", ".dmg", ".AppImage")]
+            if f.is_file() and ".tmp." not in f.name and f.suffix in (".zip", ".exe", ".dmg", ".AppImage", ".apk")]
 
 
 class VersionedStatic(StaticFiles):

@@ -1,0 +1,4 @@
+build/
+AIDD.apk
+*.keystore
+*.idsig

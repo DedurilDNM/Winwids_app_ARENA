@@ -87,4 +87,8 @@ def test_the_desktop_app_download(tmp_path, monkeypatch):
         res = client.get("/download/AIDD-Windows.zip")
         assert res.status_code == 200 and res.content == b"PK zip" and "attachment" in res.headers["content-disposition"]
         assert client.get("/download/notes.txt").status_code == 404
+        (tmp_path / "AIDD.apk").write_bytes(b"PK apk")
+        apk = client.get("/download/AIDD.apk")
+        assert apk.status_code == 200 and apk.headers["content-type"] == "application/vnd.android.package-archive"
+        assert [d["name"] for d in client.get("/api/downloads").json()] == ["AIDD-Windows.zip", "AIDD.apk"]
         assert client.get("/download/..%2Fapp.db").status_code == 404

@@ -101,6 +101,12 @@ export function promptBox(title, label, value = "", okLabel = t("Сохрани�
 }
 
 export function saveBlob(blob, name) {
+  if (window.aiddAndroid?.saveFile) { // the Android app: a WebView cannot save blobs itself
+    const r = new FileReader();
+    r.onload = () => window.aiddAndroid.saveFile(name, String(r.result).split(",")[1] || "", blob.type || "");
+    r.readAsDataURL(blob);
+    return;
+  }
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = name;

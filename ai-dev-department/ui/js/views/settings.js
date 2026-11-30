@@ -302,11 +302,13 @@ function language(box, ctx) {
 
 async function apps(box) {
   const builds = await api.downloads().catch(() => []);
-  const win = builds.find((b) => /win/i.test(b.name));
+  const win = builds.find((b) => /win/i.test(b.name) && b.name.endsWith(".zip"));
+  const apk = builds.find((b) => b.name.endsWith(".apk"));
   const desktop = Boolean(window.aiddDesktop);
+  const android = Boolean(window.aiddAndroid);
   box.innerHTML = `<h1>${esc(t("Приложения"))}</h1><p class="lead">${esc(t("AIDD работает на сервере; приложения — окно к нему. Сессии, ключи и файлы одни и те же везде."))}</p><div class="rows">
     <div class="srow"><span class="app-ic">${ic("monitor-smartphone")}</span><div class="txt"><div class="t">${esc(t("Windows"))}</div><div class="d">${esc(desktop ? t("Вы сейчас в приложении для ПК.") : win ? t("Распакуйте архив и запустите AIDD.exe; при первом запуске укажите адрес сервера: {u}", { u: location.origin }) : t("Сборки на сервере пока нет: запустите deploy/build-desktop.sh на сервере."))}</div></div><div class="ctl">${win ? `<a class="btn btn--primary" href="${esc(win.url)}" download data-testid="download-win">${ic("download")}${esc(t("Скачать"))} · ${esc(sizeText(win.size))}</a>` : ""}${desktop ? `<button type="button" class="btn" data-server>${esc(t("Сменить сервер"))}</button>` : ""}</div></div>
-    <div class="srow"><span class="app-ic">${ic("monitor-smartphone")}</span><div class="txt"><div class="t">${esc(t("Телефон"))}</div><div class="d">${esc(t("Откройте {u} в браузере телефона → меню → «Добавить на главный экран». Откроется как приложение.", { u: `${location.origin}/app/` }))}</div></div><div class="ctl">${installPrompt ? `<button type="button" class="btn" data-install>${esc(t("Установить"))}</button>` : ""}</div></div></div>`;
+    <div class="srow"><span class="app-ic">${ic("monitor-smartphone")}</span><div class="txt"><div class="t">${esc(t("Телефон"))}</div><div class="d">${esc(android ? t("Вы сейчас в приложении для Android.") : apk ? t("Android: скачайте AIDD.apk и установите (разрешите установку из этого источника). Или откройте {u} в браузере → меню → «Добавить на главный экран».", { u: `${location.origin}/app/` }) : t("Откройте {u} в браузере телефона → меню → «Добавить на главный экран». Откроется как приложение.", { u: `${location.origin}/app/` }))}</div></div><div class="ctl">${apk && !android ? `<a class="btn btn--primary" href="${esc(apk.url)}" download>${ic("download")}APK · ${esc(sizeText(apk.size))}</a>` : ""}${android ? `<button type="button" class="btn" data-server>${esc(t("Сменить сервер"))}</button>` : ""}${installPrompt && !android ? `<button type="button" class="btn" data-install>${esc(t("Установить"))}</button>` : ""}</div></div></div>`;
   $("[data-install]", box)?.addEventListener("click", async () => { installPrompt.prompt(); await installPrompt.userChoice; installPrompt = null; apps(box); });
-  $("[data-server]", box)?.addEventListener("click", () => window.aiddDesktop.changeServer());
+  box.querySelectorAll("[data-server]").forEach((b) => b.addEventListener("click", () => (window.aiddDesktop || window.aiddAndroid).changeServer()));
 }
