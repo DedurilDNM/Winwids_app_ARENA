@@ -1,0 +1,2 @@
+Source: https://github.com/pbakaus/impeccable (.claude/skills/impeccable), engine 0.1.32, Apache License 2.0 (LICENSE, NOTICE.md).
+Update: copy that folder over this one.

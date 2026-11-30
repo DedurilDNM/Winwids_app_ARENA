@@ -334,7 +334,7 @@ async def _skill(ctx: ToolContext, a: dict) -> str:
         await ctx.emit({"type": "skill", "name": skill.name})
     extra = (f"\n\nFiles of this skill (read them with Read when the instructions say so), in {skill.path}:\n"
              + "\n".join(files)) if files else ""
-    return f"# Skill: {skill.name}\n\n{skill.body()}{extra}"
+    return f"# Skill: {skill.name}\nBase directory for this skill: {skill.path}\n\n{skill.body()}{extra}"
 
 
 async def _screenshot(ctx: ToolContext, a: dict) -> str:
