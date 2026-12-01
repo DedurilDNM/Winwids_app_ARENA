@@ -115,7 +115,7 @@ ai-dev-department/
     tests/                e2e на Playwright: e2e-chat, e2e-dept, e2e-engine (настоящий Claude Code),
                           e2e-engine-openai; fake_llm.py — подставной агрегатор (OpenAI и Anthropic форматы)
   deploy/                 install.sh, install-service.sh (systemd aidd), install-freellmapi.sh, cleanup.sh, setup-cloudflare.sh,
-                          install-watchdog.sh, build-desktop.sh (сборка AIDD.exe на сервере)
+                          fix-1033.sh (надёжность туннеля, сторож), build-desktop.sh (сборка AIDD.exe)
   API_DEPARTMENT_PLAN.md  подробная документация API-отдела, движка, скриншотов, FreeLLMAPI
 ```
 
@@ -131,7 +131,8 @@ ai-dev-department/
   ```
   cd /opt/Winwids_app_ARENA && git pull origin ccr-962c893d-ko3ac4 && git log --oneline -1 && sudo systemctl restart aidd
   ```
-- Ошибка Cloudflare 1033 → `sudo systemctl restart aidd cloudflared-aidd`.
+- Ошибка Cloudflare 1033: `sudo bash ai-dev-department/deploy/fix-1033.sh` (диагноз + две копии туннеля + лимит памяти
+  приложению + swap + сторож каждые 30 с). Что делал сторож: `journalctl -t aidd-watchdog`.
 - Логи: `server/data/uvicorn.log`; `journalctl -u freellmapi`.
 
 ## Тесты (как проверять изменения)

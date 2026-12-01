@@ -124,7 +124,10 @@ set_env NOVNC_PUBLIC_BASE_URL "https://$HOST/novnc"
 set_env CORS_ORIGINS "https://$HOST"
 bash "$(dirname "$0")/install-service.sh"   # (re)creates the aidd service + log rotation, restarts it
 
-echo "== 6. Check"
+echo "== 6. Reliability (two tunnel copies, memory limits, watchdog: deploy/fix-1033.sh)"
+bash "$(dirname "$0")/fix-1033.sh" "$HOST" >/dev/null 2>&1 || echo "   fix-1033.sh reported a problem: run it by hand to see"
+
+echo "== 7. Check"
 for i in $(seq 1 30); do curl -fsS http://127.0.0.1:$LOCAL_PORT/health >/dev/null 2>&1 && break; sleep 1; done
 curl -fsS http://127.0.0.1:$LOCAL_PORT/health >/dev/null && echo "   app via Caddy: OK" || echo "   app via Caddy: NOT OK (see $SERVER_DIR/data/uvicorn.log)"
 systemctl is-active -q cloudflared-aidd && echo "   tunnel service: running" || echo "   tunnel service: NOT running (journalctl -u cloudflared-aidd -n 30)"
