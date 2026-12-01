@@ -1,7 +1,7 @@
 // Service worker: lets the app install on phones and PCs and open without the network.
 // Network first (fresh code after every update), the cache only as an offline fallback;
 // the API is never cached.
-const CACHE = "aidd-ui-v1";
+const CACHE = "aidd-ui-v2";
 const SHELL = ["./", "index.html", "manifest.webmanifest", "icon.svg", "icon-192.png"];
 
 self.addEventListener("install", (event) => {
@@ -20,8 +20,11 @@ self.addEventListener("fetch", (event) => {
   if (!url.pathname.startsWith("/app/")) return; // /api, /download: network only
   event.respondWith(
     fetch(event.request, { cache: "no-cache" })
-      .then((res) => {
-        if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(event.request, copy)); }
+      .then(async (res) => {
+        if (res.ok) { const copy = res.clone(); caches.open(CACHE).then((c) => c.put(event.request, copy)); return res; }
+        // Cloudflare's error pages (1033 and others, HTTP 52x/530) while the tunnel reconnects:
+        // the app's own copy opens instead, and it waits for the server by itself
+        if (res.status >= 520) return (await caches.match(event.request, { ignoreSearch: true })) || (await caches.match("index.html")) || res;
         return res;
       })
       .catch(() => caches.match(event.request, { ignoreSearch: true }).then((r) => r || caches.match("index.html"))),

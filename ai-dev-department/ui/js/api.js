@@ -68,18 +68,39 @@ export const auth = {
   },
 };
 
+// Cloudflare answers 530 (its «Error 1033») while the tunnel to the server reconnects — the
+// request never reached the server, so it is safe to send again; 52x: the server did not
+// answer — only reads are repeated. A short blip then goes unnoticed; a banner shows a longer one.
+const WAIT = [1, 2, 3, 5, 8, 10];
+const RETRY_ANY = new Set([530]);
+const RETRY_READ = new Set([502, 503, 504, 520, 521, 522, 523, 524]);
+let linkDown = false;
+const setLink = (down) => { if (down !== linkDown) { linkDown = down; window.dispatchEvent(new CustomEvent("aidd:link", { detail: { down } })); } };
+
 async function send(method, path, body, token) {
   const headers = {};
   const form = typeof FormData !== "undefined" && body instanceof FormData;
   if (body !== undefined && !form) headers["Content-Type"] = "application/json";
   if (token) headers.Authorization = `Bearer ${token}`;
-  try {
-    return await fetch(path, {
-      method, headers, cache: "no-store",
-      body: body === undefined ? undefined : form ? body : JSON.stringify(body),
-    });
-  } catch {
-    throw new ApiError(0, t("Нет связи с сервером"));
+  const read = method === "GET" || method === "HEAD";
+  for (let attempt = 0; ; attempt++) {
+    let res = null;
+    try {
+      res = await fetch(path, {
+        method, headers, cache: "no-store",
+        body: body === undefined ? undefined : form ? body : JSON.stringify(body),
+      });
+    } catch {
+      res = null; // no answer at all (offline, the connection dropped)
+    }
+    const again = res ? RETRY_ANY.has(res.status) || (read && RETRY_READ.has(res.status)) : read;
+    if (!again || attempt >= WAIT.length) {
+      if (res && !again) setLink(false);
+      if (!res) throw new ApiError(0, t("Нет связи с сервером"));
+      return res;
+    }
+    setLink(true);
+    await new Promise((r) => setTimeout(r, WAIT[attempt] * 1000));
   }
 }
 

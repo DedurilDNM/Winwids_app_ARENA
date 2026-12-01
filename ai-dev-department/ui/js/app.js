@@ -298,6 +298,21 @@ const notify = () => {
 };
 S.chatListeners.add(notify);
 
+// the connection to the server drops for a moment (Cloudflare 1033): requests wait and repeat
+// by themselves (js/api.js); a banner says so, instead of errors
+window.addEventListener("aidd:link", (e) => {
+  let bar = document.getElementById("linkbar");
+  if (!e.detail.down) { bar?.remove(); return; }
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "linkbar";
+    bar.className = "linkbar";
+    bar.setAttribute("role", "status");
+    document.body.appendChild(bar);
+  }
+  bar.innerHTML = `${ic("loader-circle", "spin")}<span>${esc(t("Связь с сервером восстанавливается…"))}</span>`;
+});
+
 if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
   navigator.serviceWorker.register("sw.js").catch(() => {});
 }

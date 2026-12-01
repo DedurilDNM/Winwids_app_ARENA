@@ -373,6 +373,7 @@ const EN = {
   "Телефон": "Phone",
   "Откройте {u} в браузере телефона → меню → «Добавить на главный экран». Откроется как приложение.": "Open {u} in the phone's browser → menu → “Add to Home screen”. It opens like an app.",
   "Установить": "Install",
+  "Связь с сервером восстанавливается…": "Reconnecting to the server…",
   "Вы сейчас в приложении для Android.": "You are in the Android app now.",
   "Android: скачайте AIDD.apk и установите (разрешите установку из этого источника). Или откройте {u} в браузере → меню → «Добавить на главный экран».": "Android: download AIDD.apk and install it (allow installs from this source). Or open {u} in the browser → menu → “Add to Home screen”.",
   // the mascot's states (its aria-label)
