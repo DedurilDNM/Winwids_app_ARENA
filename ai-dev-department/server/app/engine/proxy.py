@@ -44,6 +44,10 @@ PASS_HEADERS = ("anthropic-version", "anthropic-beta", "content-type", "accept",
                 "user-agent")  # Claude Code's own: some aggregators turn away unknown clients
 
 
+# OpenAI-protocol services with no Anthropic API (a «custom» key on one of them goes straight to translation)
+OPENAI_ONLY_HOSTS = ("integrate.api.nvidia.com", "api.groq.com", "api.cerebras.ai", "generativelanguage.googleapis.com")
+
+
 def anthropic_base(provider: str, base_url: str | None) -> str | None:
     """Where a key's Anthropic-format API lives, or None if the provider has none we know."""
     if provider in ANTHROPIC_BASES:
@@ -54,6 +58,8 @@ def anthropic_base(provider: str, base_url: str | None) -> str | None:
         base_url = base_url or PROVIDERS["freellmapi"].base_url
     if base_url:  # «custom» and other OpenAI-compatible aggregators: many serve /v1/messages too
         base = base_url.rstrip("/")
+        if any(h in base for h in OPENAI_ONLY_HOSTS):  # known to have no /v1/messages: translate right away
+            return None
         return base[:-3] if base.endswith("/v1") else base
     return None
 

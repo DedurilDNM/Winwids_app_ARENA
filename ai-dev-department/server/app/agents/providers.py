@@ -42,6 +42,8 @@ PROVIDERS: dict[str, Provider] = {p.id: p for p in (
     Provider("xai", "xAI", "openai", "https://api.x.ai/v1", "/models", "xai-…"),
     Provider("cerebras", "Cerebras", "openai", "https://api.cerebras.ai/v1", "/models", "csk-…"),
     Provider("fireworks", "Fireworks", "openai", "https://api.fireworks.ai/inference/v1", "/models", "fw_…"),
+    Provider("nvidia", "NVIDIA (build.nvidia.com)", "openai", "https://integrate.api.nvidia.com/v1", "/models", "nvapi-…",
+             "moonshotai/kimi-k3.1-pro"),
     Provider("custom", "Свой (OpenAI-совместимый)", "openai", "", "/models", ""),
     # FreeLLMAPI (github.com/tashfeenahmed/freellmapi): a local router over the free tiers of many
     # providers, installed next to this app (deploy/install-freellmapi.sh). The key is its unified key;
