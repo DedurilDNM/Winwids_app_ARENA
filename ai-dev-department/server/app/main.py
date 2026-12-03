@@ -121,6 +121,12 @@ class WebSecurityHeadersMiddleware(BaseHTTPMiddleware):
         return response
 
 
+try:  # file uploads (attachments, skills) need it; without it every upload is a 500
+    import multipart  # noqa: F401
+except ImportError:  # pragma: no cover
+    logger.error("python-multipart is not installed: file uploads will fail. Run: pip install -r requirements.txt")
+
+
 async def seed_admin() -> None:
     """Create admin@local on the very first run.
 

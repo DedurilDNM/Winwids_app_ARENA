@@ -1,6 +1,7 @@
 # AI Dev Department - server dependencies (Python 3.12+)
 fastapi>=0.115.0,<1.0
 uvicorn[standard]>=0.30.0
+python-multipart>=0.0.18  # file uploads (attachments, skills): FastAPI needs it for forms
 sqlalchemy[asyncio]>=2.0.30,<3.0
 aiosqlite>=0.20.0
 alembic>=1.13.0

@@ -43,8 +43,11 @@ MODES = ("department", "single", "plan")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
+MAX_PROMPT = 50_000
+
+
 class MessageIn(BaseModel):
-    prompt: str = Field(min_length=1, max_length=50_000)
+    prompt: str = Field(min_length=1, max_length=MAX_PROMPT)
     mode: str = "department"
     model: str | None = Field(default=None, max_length=240)
     effort: str | None = Field(default=None, max_length=16)  # auto | low | medium | high | xhigh | max
@@ -98,19 +101,29 @@ async def _read_message(request: Request) -> tuple[MessageIn, list[tuple[str, by
                 files.append((item.filename or "file", data))
         if len(files) > MAX_FILES:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, f"At most {MAX_FILES} files per message")
-        try:
-            body = MessageIn(prompt=str(form.get("prompt") or ""), mode=str(form.get("mode") or "department"),
-                             model=(str(form.get("model")) if form.get("model") else None),
-                             effort=(str(form.get("effort")) if form.get("effort") else None),
-                             repo=(str(form.get("repo")) if form.get("repo") else None),
-                             base_branch=(str(form.get("base_branch")) if form.get("base_branch") else None))
-        except Exception:
-            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "prompt is required") from None
-        return body, files
+        fields = {k: str(form.get(k)) for k in ("prompt", "mode", "model", "effort", "repo", "base_branch") if form.get(k)}
+        return _message(fields), files
     try:
-        return MessageIn(**(await request.json())), []
+        data = await request.json()
     except Exception:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "prompt is required") from None
+    return _message(data), []
+
+
+def _message(data) -> MessageIn:
+    """The message from JSON or form fields, with a clear answer when it cannot be taken."""
+    if not isinstance(data, dict):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "prompt is required")
+    prompt = str(data.get("prompt") or "")
+    if not prompt.strip():
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "prompt is required")
+    if len(prompt) > MAX_PROMPT:
+        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                            f"The message is longer than {MAX_PROMPT} characters: attach the text as a file")
+    try:
+        return MessageIn(**{**data, "mode": data.get("mode") or "department"})
+    except Exception as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"bad message: {exc}") from None
 
 
 def _save_uploads(workspace: str, files: list[tuple[str, bytes]]) -> list[str]:

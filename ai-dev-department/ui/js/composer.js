@@ -11,6 +11,8 @@ export const MODES = [["department", "Отдел", "ведущий раздаё�
 export const EFFORTS = [["auto", "Авто", "как в настройках роли"], ["low", "low", "быстро, для простого"], ["medium", "medium", "обычные задачи"],
   ["high", "high", "сложные задачи"], ["xhigh", "xhigh", "очень сложные"], ["max", "max", "максимум размышлений, медленно"]];
 
+const LONG_PASTE = 15000; // characters: a paste this long is attached as a file
+const MAX_MESSAGE = 45000; // the server takes up to 50 000 characters in a message
 let modelsCache = null;
 export async function allModels(force = false) {
   if (!force && modelsCache && Date.now() - modelsCache.at < 5 * 60 * 1000) return modelsCache.data;
@@ -132,6 +134,18 @@ export function composer(opts) {
     }
   });
   picker.addEventListener("change", () => { files = [...files, ...picker.files].slice(0, 10); picker.value = ""; paintFiles(); paintSend(); });
+  // a long pasted text becomes an attached .txt (as in Claude): the agents read it as a file,
+  // and a message stays within the server's limit
+  const textFile = (text) => new File([text], `${t("Вставленный текст")} ${files.length + 1}.txt`, { type: "text/plain" });
+  ta.addEventListener("paste", (e) => {
+    const text = e.clipboardData?.getData("text/plain") || "";
+    if (text.length < LONG_PASTE || files.length >= 10) return;
+    e.preventDefault();
+    files = [...files, textFile(text)];
+    paintFiles();
+    paintSend();
+    toast(t("Длинный текст приложен файлом"));
+  });
 
   function paintFiles() {
     attChips.hidden = !files.length;
@@ -141,7 +155,7 @@ export function composer(opts) {
   function paintSend() {
     let html;
     if (running) html = `<button type="button" class="send send--stop" data-stop aria-label="${esc(t("Остановить"))}" data-tip="${esc(t("Остановить"))}" data-testid="stop">${ic("square", "icon--xs")}</button>`;
-    else html = `<button type="button" class="send" data-send aria-label="${esc(t("Отправить"))}" data-tip="${esc(t("Отправить · Enter"))}" data-testid="send" ${ta.value.trim() && !busy ? "" : "disabled"}>${busy ? ic("loader-circle", "spin") : ic("arrow-up")}</button>`;
+    else html = `<button type="button" class="send" data-send aria-label="${esc(t("Отправить"))}" data-tip="${esc(t("Отправить · Enter"))}" data-testid="send" ${(ta.value.trim() || files.length) && !busy ? "" : "disabled"}>${busy ? ic("loader-circle", "spin") : ic("arrow-up")}</button>`;
     if (slot.dataset.k !== html) { slot.innerHTML = html; slot.dataset.k = html; }
   }
 
@@ -271,8 +285,13 @@ export function composer(opts) {
   });
 
   async function send() {
-    const prompt = ta.value.trim();
-    if (!prompt || busy || running) return;
+    let prompt = ta.value.trim();
+    if ((!prompt && !files.length) || busy || running) return;
+    if (prompt.length > MAX_MESSAGE) { // typed or dropped in another way: send the text as a file
+      files = [...files, textFile(prompt)].slice(0, 10);
+      prompt = t("Текст задачи — в приложенном файле.");
+    }
+    if (!prompt) prompt = t("Посмотри приложенные файлы.");
     busy = true;
     paintSend();
     try {

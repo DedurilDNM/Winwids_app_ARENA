@@ -92,3 +92,14 @@ def test_the_desktop_app_download(tmp_path, monkeypatch):
         assert apk.status_code == 200 and apk.headers["content-type"] == "application/vnd.android.package-archive"
         assert [d["name"] for d in client.get("/api/downloads").json()] == ["AIDD-Windows.zip", "AIDD.apk"]
         assert client.get("/download/..%2Fapp.db").status_code == 404
+
+
+def test_a_too_long_message_says_so():
+    """A message over the limit gets a clear answer (attach it as a file), not «prompt is required»."""
+    with TestClient(app) as client:
+        token = client.post("/api/auth/login", json={"email": "admin@local", "password": "admin-test-pass"}).json()["access_token"]
+        client.headers["Authorization"] = f"Bearer {token}"
+        r = client.post("/api/chats", json={"prompt": "x" * 50_001})
+        assert r.status_code == 413 and "attach the text as a file" in r.json()["detail"]
+        assert client.post("/api/chats", json={"prompt": "  "}).status_code == 422
+        assert client.post("/api/chats", content=b"not json", headers={"content-type": "application/json"}).status_code == 422
