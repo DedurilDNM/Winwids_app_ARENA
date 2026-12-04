@@ -5,6 +5,7 @@
 #
 #   sudo bash install-vps-guard.sh            (asks for the address and the Instabox API key; safe to re-run)
 #
+# A Tailscale address (*.ts.net) is checked on the VM itself through the API: the VPS does not join the tailnet.
 # Safe next to a VPN: opens no ports, touches no firewall, network or VPN settings; only outgoing HTTPS,
 # lowest CPU/IO priority, at most 40 MB of memory. Needs python3 (no packages).
 # Log: journalctl -t aidd-vps-guard -n 30 --no-pager      Remove: systemctl disable --now aidd-vps-guard.timer
@@ -26,7 +27,7 @@ touch "$ENV"; chmod 600 "$ENV"
 get() { sed -n "s/^$1=//p" "$ENV" | tail -1; }
 put() { grep -v "^$1=" "$ENV" > "$ENV.tmp" || true; echo "$1=$2" >> "$ENV.tmp"; mv "$ENV.tmp" "$ENV"; chmod 600 "$ENV"; }
 if [ -z "$(get AIDD_URL)" ]; then
-  read -r -p "AIDD address (e.g. https://app.example.com): " v </dev/tty; put AIDD_URL "${v%/}"
+  read -r -p "AIDD address as you open it (Cloudflare domain or https://<vm>.<tailnet>.ts.net/app/): " v </dev/tty; put AIDD_URL "${v%/}"
 fi
 if [ -z "$(get IB_KEY)" ]; then
   read -r -s -p "Instabox API key of the AIDD VM (not shown): " v </dev/tty; echo; put IB_KEY "$v"

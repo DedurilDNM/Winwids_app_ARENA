@@ -24,6 +24,9 @@ ENV_FILE="$ROOT/server/.env"
 TOKEN_FILE=/etc/cloudflared/ai-dept.env
 UNIT1=cloudflared-aidd
 UNIT2=cloudflared-aidd-2
+# with no Cloudflare tunnel (the site goes through Tailscale: deploy/setup-tailscale.sh) the tunnel steps are
+# skipped and the watchdog restarts Caddy and Tailscale instead
+HAVE_CF=0; [ -s "$TOKEN_FILE" ] && HAVE_CF=1
 HOST="${1:-}"
 if [ -z "$HOST" ] && [ -f "$ENV_FILE" ]; then
   HOST="$(grep -E '^CORS_ORIGINS=' "$ENV_FILE" | head -1 | cut -d= -f2- | cut -d, -f1)"
@@ -64,8 +67,10 @@ if systemctl cat "$UNIT1" >/dev/null 2>&1; then
     echo "Ошибки туннеля:"; echo "$TERR" | cut -c1-220 | sed 's/^/   /'
     REASONS+=("туннель терял связь с Cloudflare (ошибки выше)")
   fi
+elif [ $HAVE_CF = 1 ]; then
+  echo "Туннель $UNIT1 ещё не создан: создаю ниже"
 else
-  echo "Туннель $UNIT1 не найден: сначала deploy/setup-cloudflare.sh"; exit 1
+  echo "Cloudflare-туннеля нет: сторожу приложение, Caddy и Tailscale"
 fi
 OTHER="$(pgrep -a cloudflared | grep -v -- "--metrics 127.0.0.1:2024[12]" || true)"
 [ -n "$OTHER" ] && { echo "Другие процессы cloudflared (не наши):"; echo "$OTHER" | sed -E 's/eyJ[A-Za-z0-9._-]+/<token>/g' | sed 's/^/   /'; }
@@ -86,6 +91,7 @@ fi
 line
 
 # ============================================================ 2. tunnel: update, two copies
+if [ $HAVE_CF = 1 ]; then
 echo "== 2. Туннель: свежий cloudflared, две копии, приоритет"
 case "$(dpkg --print-architecture 2>/dev/null)" in
   amd64) DEB=cloudflared-linux-amd64.deb ;; arm64) DEB=cloudflared-linux-arm64.deb ;; *) DEB="" ;;
@@ -138,10 +144,11 @@ write_tunnel "$UNIT1" 20241
 write_tunnel "$UNIT2" 20242
 pkill -f "cloudflared tunnel .*--url" 2>/dev/null || true   # old quick tunnels
 echo "   $UNIT1 (127.0.0.1:20241) и $UNIT2 (127.0.0.1:20242): одна и та же связь, Cloudflare берёт живую"
+fi
 
 # ============================================================ 3. memory
 echo "== 3. Память: лимит приложению, swap"
-for unit in aidd freellmapi caddy; do
+for unit in aidd freellmapi caddy tailscaled; do
   systemctl cat "$unit" >/dev/null 2>&1 || continue
   mkdir -p "/etc/systemd/system/$unit.service.d"
   rm -f "/etc/systemd/system/$unit.service.d/10-always-restart.conf"
@@ -153,7 +160,7 @@ for unit in aidd freellmapi caddy; do
       # stops them and the app restarts, instead of the whole server (and the tunnel) freezing
       echo "MemoryHigh=70%"; echo "MemoryMax=80%"; echo "OOMScoreAdjust=300"
     fi
-    [ "$unit" = caddy ] && echo "OOMScoreAdjust=-900"
+    [ "$unit" = caddy ] || [ "$unit" = tailscaled ] && echo "OOMScoreAdjust=-900"
   } > "/etc/systemd/system/$unit.service.d/10-aidd-reliability.conf"
   echo "   $unit: всегда перезапускать$([ "$unit" = aidd ] && echo ', память не больше 80% (агенты не повесят сервер)')"
 done
@@ -202,9 +209,14 @@ if [ -n "$HOST" ] && curl -fsS --max-time 20 http://127.0.0.1:8000/health >/dev/
     n=$(fails public)
     logger -t aidd-watchdog "https://$HOST/health -> HTTP $code (check $n)"
     if [ "$n" -ge 2 ]; then
-      logger -t aidd-watchdog "public address down: restarting the tunnel copies one by one"
-      systemctl restart cloudflared-aidd-2; for i in $(seq 1 20); do ready 20242 && break; sleep 1; done
-      systemctl restart cloudflared-aidd; for i in $(seq 1 20); do ready 20241 && break; sleep 1; done
+      if systemctl cat cloudflared-aidd >/dev/null 2>&1; then
+        logger -t aidd-watchdog "public address down: restarting the tunnel copies one by one"
+        systemctl restart cloudflared-aidd-2; for i in $(seq 1 20); do ready 20242 && break; sleep 1; done
+        systemctl restart cloudflared-aidd; for i in $(seq 1 20); do ready 20241 && break; sleep 1; done
+      else  # Tailscale: tailscale serve -> Caddy -> the app (the app itself answers, checked above)
+        logger -t aidd-watchdog "public address down: restarting Caddy and Tailscale"
+        systemctl restart caddy 2>/dev/null; systemctl restart tailscaled 2>/dev/null; sleep 10
+      fi
       ok public
     fi
   fi
@@ -254,22 +266,24 @@ printf "[Journal]\nStorage=persistent\nSystemMaxUse=300M\n" > /etc/systemd/journ
 systemctl restart systemd-journald 2>/dev/null || true
 
 systemctl daemon-reload
-systemctl enable -q "$UNIT1" "$UNIT2"
-for unit in aidd caddy freellmapi; do systemctl cat "$unit" >/dev/null 2>&1 && systemctl enable -q "$unit"; done
+[ $HAVE_CF = 1 ] && systemctl enable -q "$UNIT1" "$UNIT2"
+for unit in aidd caddy tailscaled freellmapi; do systemctl cat "$unit" >/dev/null 2>&1 && systemctl enable -q "$unit"; done
 # the app keeps running (no restart needed for its new limits to apply: systemd sets them live)
 systemctl set-property --runtime aidd MemoryHigh=70% MemoryMax=80% >/dev/null 2>&1 || true
 # the tunnel copies one at a time, so the site does not go down while this runs
-systemctl restart "$UNIT2"; for i in $(seq 1 30); do curl -fsS --max-time 3 http://127.0.0.1:20242/ready >/dev/null 2>&1 && break; sleep 1; done
-systemctl restart "$UNIT1"; for i in $(seq 1 30); do curl -fsS --max-time 3 http://127.0.0.1:20241/ready >/dev/null 2>&1 && break; sleep 1; done
+if [ $HAVE_CF = 1 ]; then
+  systemctl restart "$UNIT2"; for i in $(seq 1 30); do curl -fsS --max-time 3 http://127.0.0.1:20242/ready >/dev/null 2>&1 && break; sleep 1; done
+  systemctl restart "$UNIT1"; for i in $(seq 1 30); do curl -fsS --max-time 3 http://127.0.0.1:20241/ready >/dev/null 2>&1 && break; sleep 1; done
+fi
 systemctl enable -q --now aidd-watchdog.timer
 
 # ============================================================ check
 echo "== Проверка"
 line
-for unit in aidd caddy "$UNIT1" "$UNIT2" freellmapi aidd-watchdog.timer; do
+for unit in aidd caddy tailscaled "$UNIT1" "$UNIT2" freellmapi aidd-watchdog.timer; do
   systemctl cat "$unit" >/dev/null 2>&1 && printf "   %-22s %s\n" "$unit" "$(systemctl is-active "$unit")"
 done
-for p in 20241 20242; do
+[ $HAVE_CF = 1 ] && for p in 20241 20242; do
   curl -fsS --max-time 5 "http://127.0.0.1:$p/ready" >/dev/null 2>&1 && echo "   туннель :$p — связь с Cloudflare есть" || echo "   туннель :$p — связи нет (journalctl -u cloudflared-aidd -n 30 --no-pager)"
 done
 if [ -n "$HOST" ]; then
