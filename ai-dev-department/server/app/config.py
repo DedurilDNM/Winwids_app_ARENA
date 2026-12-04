@@ -263,6 +263,9 @@ class Settings(BaseSettings):
     AGENT_BASH_TIMEOUT_SECONDS: float = 120
     # every key of a role's provider limited this long -> the role's next fallback model takes over
     AGENT_FALLBACK_AFTER_SECONDS: float = 60
+    # Claude Code engine: when every key of the model's provider is limited and the role has no
+    # fallback left, the strongest model of another provider with a free key takes over the turn
+    ENGINE_AUTO_FALLBACK: bool = True
     AGENT_BASH_SANDBOX: str = "auto"  # auto (bwrap when installed) | bwrap (required) | off
     AGENT_SCREENSHOT_CHROMIUM: str = ""  # a Chromium binary for agent screenshots; empty = Playwright's, else Camoufox
     # Claude Code as the engine of the chats (app/engine): auto = when installed and the lead's

@@ -307,8 +307,13 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
     async def emit(agent_id: str, event: dict) -> None:
         await st.event(agent_id, event)
 
+    # when every key of a model's provider is limited, the proxy moves its requests to the role's
+    # fallbacks (then to the strongest model with a free key) without ending the turn
+    chains: dict[str, list[dict]] = {}
+    for sp in [lead, *specs.values()]:
+        chains.setdefault(sp.model, [f for f in sp.fallbacks if f.get("provider") in PROVIDERS and f.get("model")])
     access = proxy.RunAccess(user_id=st.user_id, run_id=st.run_id, models=models, default_provider=lead.provider,
-                             workspace=ws, emit=emit, should_continue=st.alive)
+                             workspace=ws, emit=emit, should_continue=st.alive, fallbacks=chains)
     token = proxy.open_access(access)
     base = f"{s.ENGINE_CALLBACK_URL.rstrip('/')}/api/llm-proxy/{token}"
     mcp = {"mcpServers": {"aidd": {"command": sys.executable, "args": ["-I", str(MCP_SERVER)],
