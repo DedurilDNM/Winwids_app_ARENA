@@ -92,15 +92,19 @@ async function keys(box, timers) {
   await first;
 }
 
-function addKey(providers, done) {
+/** The «add a key» dialog. preset (from the radar's catalogue): {provider, base_url, label, keys_url}. */
+export function addKey(providers, done, preset = {}) {
   dialog(t("Ключ в котёл"), (body, close) => {
-    let prov = providers[0]?.id;
+    let prov = providers.some((p) => p.id === preset.provider) ? preset.provider : providers[0]?.id;
     body.innerHTML = `<form class="dlg-form"><label class="lbl">${esc(t("Агрегатор"))}<button type="button" class="selbtn selbtn--full" data-prov aria-haspopup="menu" aria-expanded="false" data-testid="key-provider"><span></span>${ic("chevrons-up-down")}</button></label>
       <label class="lbl">${esc(t("Ключ"))}<input class="input input--full mono" type="password" autocomplete="off" required data-key data-testid="key-secret"></label>
       <label class="lbl">${esc(t("Название (необязательно)"))}<input class="input input--full" data-label maxlength="80"></label>
       <label class="lbl" data-base-wrap hidden>${esc(t("Адрес OpenAI-совместимого сервиса"))}<input class="input input--full mono" data-base placeholder="https://…/v1"></label>
       <p class="muted small">${esc(t("Ключ хранится зашифрованным; виден только по последним 4 символам."))}</p>
       <div class="dlg-acts"><span class="pop-err err-text"></span><button type="button" class="btn" data-no>${esc(t("Отмена"))}</button><button type="submit" class="btn btn--primary" data-testid="key-submit">${esc(t("Проверить и добавить"))}</button></div></form>`;
+    if (preset.label) $("[data-label]", body).value = preset.label;
+    if (preset.base_url) $("[data-base]", body).value = preset.base_url;
+    if (preset.keys_url) $(".dlg-form > .muted.small", body).insertAdjacentHTML("beforebegin", `<p class="small"><a href="${esc(preset.keys_url)}" target="_blank" rel="noopener noreferrer">${esc(t("Где взять ключ"))} ${ic("external-link", "icon--xs")}</a></p>`);
     const sync = () => {
       const p = providers.find((x) => x.id === prov);
       $("[data-prov] span", body).textContent = p?.name || "";

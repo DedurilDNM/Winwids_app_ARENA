@@ -30,6 +30,8 @@ os.environ["AUTO_RESUME_INTERRUPTED"] = "false"  # tests decide themselves (see 
 os.environ["ADAPTER_MIN_NAV_INTERVAL_SECONDS"] = "0"  # no pacing between page loads in tests (own tests below)
 os.environ["ENGINE"] = "native"  # the built-in agents unless a test picks Claude Code (test_engine)
 os.environ["BROWSER_ENABLED"] = "true"  # the browser tests use a fake Camoufox
+os.environ["RADAR_ENABLED"] = "false"  # no network: test_radar drives the radar with a fake transport
+os.environ["RADAR_FILE"] = str(_TMP / "radar.json")
 
 os.environ["TEST_DB_PATH"] = str(_TMP / "test.db")
 

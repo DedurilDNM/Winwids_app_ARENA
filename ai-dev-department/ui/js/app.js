@@ -7,11 +7,12 @@ import { closeAll, menuOpen, mhead, mi, openMenu, sep } from "./menu.js";
 import { $, $$, esc, ic, narrow, pref } from "./ui.js";
 import { renderChat, renderNew } from "./views/session.js";
 import { renderArtifacts, renderPlugins, renderSearch } from "./views/pages.js";
+import { radarSeen, renderRadar } from "./views/radar.js";
 import { renderSettings } from "./views/settings.js";
 import { renderLogin } from "./views/login.js";
 
 const root = document.getElementById("root");
-const S = { me: null, chats: [], cleanup: null, chatTimer: 0, chatListeners: new Set(), collapsed: pref.json("collapsed", {}), lastSettings: "keys" };
+const S = { me: null, chats: [], cleanup: null, chatTimer: 0, radarTimer: 0, chatListeners: new Set(), collapsed: pref.json("collapsed", {}), lastSettings: "keys" };
 const desktop = window.aiddDesktop || null;
 const shell = desktop || window.aiddAndroid || null; // the desktop or the Android app (both can change the server)
 if (desktop) document.documentElement.classList.add("desktop", `desktop--${desktop.platform || "win32"}`);
@@ -29,6 +30,7 @@ auth.onLogout(() => showLogin());
 function showLogin() {
   S.me = null;
   clearTimeout(S.chatTimer);
+  clearTimeout(S.radarTimer);
   S.cleanup?.();
   S.cleanup = null;
   closeAll(false);
@@ -39,7 +41,28 @@ function start() {
   renderShell();
   loadChats();
   route();
+  loadRadarBadge();
 }
+
+// ------------------------------------------------------------------ the radar's counter in the sidebar
+
+const RADAR_BADGE_MS = 10 * 60 * 1000;
+async function loadRadarBadge() {
+  clearTimeout(S.radarTimer);
+  if (!S.me) return;
+  const el = $("#radar-badge");
+  if (el && !location.hash.startsWith("#/radar") && !document.hidden) {
+    try {
+      const c = await api.radarBadge(radarSeen());
+      const n = (c.news || 0) + (c.services || 0);
+      el.textContent = n > 99 ? "99+" : String(n);
+      el.hidden = !n;
+      el.setAttribute("aria-label", t("новое: {n}", { n }));
+    } catch { /* the next tick tries again */ }
+  } else if (el && location.hash.startsWith("#/radar")) el.hidden = true;
+  S.radarTimer = setTimeout(loadRadarBadge, RADAR_BADGE_MS);
+}
+window.addEventListener("aidd:radar-seen", () => { const el = $("#radar-badge"); if (el) el.hidden = true; });
 
 // ------------------------------------------------------------------ shell
 
@@ -68,6 +91,7 @@ function renderShell() {
           <button class="nav-item" type="button" data-go="#/search" data-route="search" data-tip="${esc(t("Поиск · Ctrl+K"))}">${ic("search")}${esc(t("Поиск"))}</button>
           <button class="nav-item" type="button" data-go="#/artifacts" data-route="artifacts">${ic("copy")}${esc(t("Артефакты"))}</button>
           <button class="nav-item" type="button" data-go="#/plugins" data-route="plugins">${ic("plug")}${esc(t("Плагины"))}</button>
+          <button class="nav-item" type="button" data-go="#/radar/news" data-route="radar" data-testid="nav-radar">${ic("radar")}${esc(t("Радар"))}<span class="nav-badge" id="radar-badge" hidden></span></button>
           <button class="nav-item" type="button" data-act="more" aria-haspopup="menu" aria-expanded="false">${ic("ellipsis")}${esc(t("Ещё"))}</button>
         </nav>
         <div class="side-groups" id="groups" aria-label="${esc(t("Сессии по репозиториям"))}" data-testid="chat-list"></div>
@@ -242,6 +266,7 @@ async function route() {
   else if (name === "search") cleanup = renderSearch(view, ctx);
   else if (name === "artifacts") cleanup = await renderArtifacts(view, ctx);
   else if (name === "plugins") cleanup = await renderPlugins(view, ctx, arg);
+  else if (name === "radar") { $("#radar-badge")?.setAttribute("hidden", ""); cleanup = await renderRadar(view, ctx, arg); }
   else if (name === "settings") { S.lastSettings = arg || "keys"; cleanup = await renderSettings(view, ctx, arg); }
   else cleanup = await renderNew(view, ctx);
   S.cleanup = cleanup || null;
