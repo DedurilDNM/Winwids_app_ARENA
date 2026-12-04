@@ -267,6 +267,17 @@ def _lead_spec(specs: dict[str, AgentSpec], lead: str, mode: str, model: str | N
     return spec.role, spec
 
 
+async def _has_key(user_id: int, provider: str) -> bool:
+    """A key of the provider that is not rejected: a limited one counts (the turn waits for it or
+    switches with a visible notice instead of quietly running on another aggregator)."""
+    from app.db import SessionLocal
+
+    async with SessionLocal() as db:
+        return (await db.execute(select(ApiKey.id).where(
+            ApiKey.user_id == user_id, ApiKey.provider == provider,
+            ApiKey.status.in_(("available", "limited"))).limit(1))).first() is not None
+
+
 async def _own_provider(user_id: int, spec: AgentSpec) -> AgentSpec:
     """«custom:coding-router-preview» picked while Arena was a «Свой» key: the model is the default of
     a provider the user now has its own key for -> run it there, not on whatever «custom» aggregator
@@ -274,7 +285,7 @@ async def _own_provider(user_id: int, spec: AgentSpec) -> AgentSpec:
     if spec.provider != "custom":
         return spec
     for pid, prov in PROVIDERS.items():
-        if pid != "custom" and prov.default_model == spec.model and await key_pool.has_available(user_id, pid, spec.model):
+        if pid != "custom" and prov.default_model == spec.model and await _has_key(user_id, pid):
             logger.info("Model %s is %s's own: running it there, not on a «custom» key", spec.model, prov.name)
             return dataclasses.replace(spec, provider=pid)
     return spec
