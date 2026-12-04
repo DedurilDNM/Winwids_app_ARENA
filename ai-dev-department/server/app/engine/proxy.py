@@ -76,6 +76,27 @@ def fits(provider: str, tokens: int) -> bool:
     return cap is None or tokens <= cap
 
 
+_OUT_LIMITS: dict[tuple[str, str], int] = {}  # (provider, model) -> tokens a minute it takes (input + max_tokens)
+
+
+def limit_and_requested(detail: str) -> tuple[int, int] | None:
+    """Groq: «... (TPM|ITPM): Limit 7000, Requested 20001 ...»."""
+    found = re.search(r"limit\D{0,3}(\d{3,9})\D{1,5}requested\D{0,3}(\d{3,9})", detail, re.I)
+    return (int(found.group(1)), int(found.group(2))) if found else None
+
+
+def fitted_max_tokens(provider: str, model: str, payload: dict, input_tokens: int | None = None) -> int | None:
+    """max_tokens that keeps input + max_tokens within the model's per-minute limit (Groq counts the
+    asked-for output too: 3.6k of input + Claude Code's 16k max_tokens = «Requested 20001» > 7000)."""
+    limit = _OUT_LIMITS.get((provider, model))
+    if not limit:
+        return None
+    if input_tokens is None:  # our estimate: a bit generous, the exact count comes with a 413
+        input_tokens = int(estimate_tokens(json.dumps(payload.get("messages") or [], ensure_ascii=False).encode()) * 1.3)
+    room = limit - input_tokens - 64
+    return room if room >= 1024 else None
+
+
 def learn_cap(provider: str, tokens: int, detail: str) -> None:
     """A 413 «too large»: remember the provider's limit (Groq says «Limit 8000»), else just under this size."""
     found = re.search(r"limit\D{0,3}(\d{3,8})", detail, re.I)
@@ -218,6 +239,22 @@ async def strongest_available(user_id: int, skip: set[tuple[str, str]], tokens: 
     return None
 
 
+async def _keys_state(user_id: int, provider: str) -> str:
+    """«: …a1b2 limited (429 · лимит запросов)» - why the provider's keys are out, for the chat."""
+    try:
+        from sqlalchemy import select
+
+        from app.models import ApiKey
+
+        async with key_pool.sessions() as db:
+            keys = list((await db.execute(select(ApiKey).where(
+                ApiKey.user_id == user_id, ApiKey.provider == provider))).scalars())
+    except Exception:
+        return ""
+    parts = [f"…{k.key_tail} {k.status}" + (f" ({k.status_reason})" if k.status_reason else "") for k in keys[:4]]
+    return (": " + "; ".join(parts)) if parts else ": ключей нет"
+
+
 def for_model(body: dict, model: str) -> dict:
     """The same request for another model. The whole conversation goes along (nothing is lost); only
     thinking blocks are dropped: their signatures belong to the model that wrote them, and another
@@ -252,6 +289,7 @@ class _Routes:
             and (f["provider"], f["model"]) != (first["provider"], first["model"])])
         self.index = 0
         self.auto_tried = not bool(getattr(get_settings(), "ENGINE_AUTO_FALLBACK", True))
+        self.max_out: dict[tuple[str, str], int] = {}  # max_tokens a 413 showed the model can take
 
     @property
     def provider(self) -> str:
@@ -333,7 +371,7 @@ async def _forward(token: str, request: Request, path: str) -> Response:
         # every key of this provider is limited: another model takes over at once (the turn goes on,
         # the whole conversation is in the request); only busy keys are worth a short wait
         if routes.more() and not await key_pool.has_available(access.user_id, routes.provider, routes.model):
-            if await routes.advance("все ключи в лимите"):
+            if await routes.advance("все ключи в лимите" + await _keys_state(access.user_id, routes.provider)):
                 continue
         provider, model = routes.provider, routes.model
         try:
@@ -356,7 +394,11 @@ async def _forward(token: str, request: Request, path: str) -> Response:
             from app.agents.providers import base_url_for
 
             target = base_url_for(lease.provider, lease.base_url) + "/chat/completions"
-            send_body = json.dumps(translate.to_openai(body), ensure_ascii=False).encode()
+            payload = translate.to_openai(body)
+            fitted = routes.max_out.get((provider, model)) or fitted_max_tokens(provider, model, payload)
+            if fitted and int(payload.get("max_tokens") or 0) > fitted:
+                payload["max_tokens"] = fitted
+            send_body = json.dumps(payload, ensure_ascii=False).encode()
             out_headers = {"authorization": f"Bearer {lease.secret}", "content-type": "application/json",
                            "user-agent": headers.get("user-agent", "aidd")}
             if lease.provider.id == "openrouter":
@@ -409,7 +451,28 @@ async def _forward(token: str, request: Request, path: str) -> Response:
                 # smaller than one Claude Code request (system prompt + tools ≈ 15-25k tokens). Waiting
                 # will not help: another model takes the turn. Never pass 413 on as is: Claude Code
                 # shows it as «Request too large (max 32MB) ... images and attachments».
-                learn_cap(provider, estimate_tokens(send_body), message)
+                numbers, sent_max = limit_and_requested(message), 0
+                if openai_mode:
+                    try:
+                        sent_max = int(json.loads(send_body).get("max_tokens") or 0)
+                    except ValueError:
+                        pass
+                if numbers and sent_max and numbers[1] - sent_max < numbers[0]:
+                    # the input fits, the asked-for output does not: ask for less output, same model
+                    limit, requested = numbers
+                    _OUT_LIMITS[(provider, model)] = limit
+                    room = fitted_max_tokens(provider, model, {}, input_tokens=requested - sent_max)
+                    if room and room < sent_max and (provider, model) not in routes.max_out:
+                        routes.max_out[(provider, model)] = room
+                        logger.info("Engine proxy: %s model=%s takes %s tokens a minute; max_tokens %s -> %s",
+                                    provider, model, limit, sent_max, room)
+                        continue
+                if numbers and sent_max:  # the input alone is too big: scale the limit to our estimate
+                    limit, requested = numbers
+                    est = estimate_tokens(send_body)
+                    learn_cap(provider, est, f"limit {max(1, est * limit // max(1, requested - sent_max))}")
+                else:
+                    learn_cap(provider, estimate_tokens(send_body), message)
                 routes.auto_tried = routes.auto_tried and routes.index < len(routes.options) - 1
                 if routes.more() and await routes.advance("запрос больше лимита модели (413)"):
                     continue
