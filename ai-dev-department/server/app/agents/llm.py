@@ -106,6 +106,8 @@ def classify(status: int, message: str = "", headers=None, provider_id: str = ""
             return NO_CREDITS, None
         return RATE_LIMITED, _retry_after(headers)
     if status == 402:
+        if provider_id == "arena":  # Arena: only the asked model needs paid funds (its direct models);
+            return REQUEST, None    # the key still serves the router (coding-router-preview)
         return NO_CREDITS, None
     if status == 401:
         return INVALID, None

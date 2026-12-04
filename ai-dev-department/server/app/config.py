@@ -282,6 +282,8 @@ class Settings(BaseSettings):
     # tokens one request may hold per provider (free-tier tokens-per-minute caps): a Claude Code
     # request (~15-25k tokens) is not sent where it cannot fit. «provider:tokens,...»; a 413 teaches more
     ENGINE_PROVIDER_TOKEN_CAPS: str = "groq:12000"
+    # Arena API: offer its direct models too (they need the «All models» balance); off = the router only
+    ARENA_DIRECT_MODELS: bool = False
     AGENT_BASH_SANDBOX: str = "auto"  # auto (bwrap when installed) | bwrap (required) | off
     AGENT_SCREENSHOT_CHROMIUM: str = ""  # a Chromium binary for agent screenshots; empty = Playwright's, else Camoufox
     # Claude Code as the engine of the chats (app/engine): auto = when installed and the lead's
