@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import secrets
 import time
 from dataclasses import dataclass, field
@@ -41,7 +42,8 @@ router = APIRouter(prefix="/api/llm-proxy", tags=["engine"], include_in_schema=F
 
 HTTP_TRANSPORT = None  # tests: an httpx transport standing in for the providers
 # providers that speak the Anthropic Messages API (base URL without /v1/messages)
-ANTHROPIC_BASES = {"anthropic": "https://api.anthropic.com", "deepseek": "https://api.deepseek.com/anthropic"}
+ANTHROPIC_BASES = {"anthropic": "https://api.anthropic.com", "deepseek": "https://api.deepseek.com/anthropic",
+                   "arena": "https://api.arena.ai"}
 # request headers passed on to the provider (the key is put in by the proxy)
 PASS_HEADERS = ("anthropic-version", "anthropic-beta", "content-type", "accept", "x-stainless-helper-method",
                 "user-agent")  # Claude Code's own: some aggregators turn away unknown clients
@@ -49,6 +51,37 @@ PASS_HEADERS = ("anthropic-version", "anthropic-beta", "content-type", "accept",
 
 # OpenAI-protocol services with no Anthropic API (a «custom» key on one of them goes straight to translation)
 OPENAI_ONLY_HOSTS = ("integrate.api.nvidia.com", "api.groq.com", "api.cerebras.ai", "generativelanguage.googleapis.com")
+
+
+_LEARNED_CAPS: dict[str, int] = {}  # provider -> tokens a request was too big at (from a 413)
+
+
+def estimate_tokens(raw: bytes) -> int:
+    return max(1, len(raw) // 4)
+
+
+def token_cap(provider: str) -> int | None:
+    """How many tokens one request to this provider may hold, if known (free-tier TPM caps)."""
+    caps = {}
+    for part in str(getattr(get_settings(), "ENGINE_PROVIDER_TOKEN_CAPS", "") or "").split(","):
+        name, _, num = part.strip().partition(":")
+        if name and num.strip().isdigit():
+            caps[name.strip()] = int(num)
+    known = [c for c in (caps.get(provider), _LEARNED_CAPS.get(provider)) if c]
+    return min(known) if known else None
+
+
+def fits(provider: str, tokens: int) -> bool:
+    cap = token_cap(provider)
+    return cap is None or tokens <= cap
+
+
+def learn_cap(provider: str, tokens: int, detail: str) -> None:
+    """A 413 «too large»: remember the provider's limit (Groq says «Limit 8000»), else just under this size."""
+    found = re.search(r"limit\D{0,3}(\d{3,8})", detail, re.I)
+    cap = min(int(found.group(1)), tokens - 1) if found else tokens - 1  # below this request, whatever we estimate
+    cap = max(1, cap)
+    _LEARNED_CAPS[provider] = min(cap, _LEARNED_CAPS.get(provider, cap))
 
 
 def too_large_message(provider: str, model: str, detail: str) -> str:
@@ -166,8 +199,9 @@ async def _candidates(user_id: int) -> list[dict]:
     return found
 
 
-async def strongest_available(user_id: int, skip: set[tuple[str, str]]) -> dict | None:
-    """The strongest model of a provider that has a free key right now, or None."""
+async def strongest_available(user_id: int, skip: set[tuple[str, str]], tokens: int = 0) -> dict | None:
+    """The strongest model of a provider that has a free key right now and room for a request this
+    big (Groq's free tier takes 6-12k tokens a minute, a Claude Code request is ~15-25k), or None."""
     try:
         found = await _candidates(user_id)
     except Exception:
@@ -175,7 +209,7 @@ async def strongest_available(user_id: int, skip: set[tuple[str, str]]) -> dict 
         return None
     free: dict[str, bool] = {}
     for c in found:
-        if (c["provider"], c["model"]) in skip:
+        if (c["provider"], c["model"]) in skip or not fits(c["provider"], tokens):
             continue
         if c["provider"] not in free:
             free[c["provider"]] = await key_pool.has_available(user_id, c["provider"], c["model"])
@@ -245,7 +279,8 @@ class _Routes:
                 return False
             self.auto_tried = True
             best = await strongest_available(self.access.user_id,
-                                             {(o["provider"], o["model"]) for o in self.options})
+                                             {(o["provider"], o["model"]) for o in self.options},
+                                             estimate_tokens(self._raw))
             if best is None:
                 return False
             self.options.append(best)
@@ -374,6 +409,8 @@ async def _forward(token: str, request: Request, path: str) -> Response:
                 # smaller than one Claude Code request (system prompt + tools ≈ 15-25k tokens). Waiting
                 # will not help: another model takes the turn. Never pass 413 on as is: Claude Code
                 # shows it as «Request too large (max 32MB) ... images and attachments».
+                learn_cap(provider, estimate_tokens(send_body), message)
+                routes.auto_tried = routes.auto_tried and routes.index < len(routes.options) - 1
                 if routes.more() and await routes.advance("запрос больше лимита модели (413)"):
                     continue
                 return _anthropic_error(400, "invalid_request_error", too_large_message(provider, model, message))

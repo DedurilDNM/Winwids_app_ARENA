@@ -44,6 +44,8 @@ PROVIDERS: dict[str, Provider] = {p.id: p for p in (
     Provider("fireworks", "Fireworks", "openai", "https://api.fireworks.ai/inference/v1", "/models", "fw_…"),
     Provider("nvidia", "NVIDIA (build.nvidia.com)", "openai", "https://integrate.api.nvidia.com/v1", "/models", "nvapi-…",
              "moonshotai/kimi-k3.1-pro"),
+    # Arena API (platform.arena.ai): OpenAI and Anthropic protocols; «coding-router-preview» is its router
+    Provider("arena", "Arena API", "openai", "https://api.arena.ai/v1", "/models", "", "coding-router-preview"),
     Provider("custom", "Свой (OpenAI-совместимый)", "openai", "", "/models", ""),
     # FreeLLMAPI (github.com/tashfeenahmed/freellmapi): a local router over the free tiers of many
     # providers, installed next to this app (deploy/install-freellmapi.sh). The key is its unified key;
