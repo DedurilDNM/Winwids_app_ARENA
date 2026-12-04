@@ -51,6 +51,16 @@ PASS_HEADERS = ("anthropic-version", "anthropic-beta", "content-type", "accept",
 OPENAI_ONLY_HOSTS = ("integrate.api.nvidia.com", "api.groq.com", "api.cerebras.ai", "generativelanguage.googleapis.com")
 
 
+def too_large_message(provider: str, model: str, detail: str) -> str:
+    """What the chat shows when a request does not fit the model's limit and no other model is left."""
+    text = (f"Запрос не помещается в лимит модели {provider}:{model} (HTTP 413). "
+            "Движок Claude Code шлёт ~15-25 тыс. токенов даже на «привет»")
+    if provider == "groq" or "tokens per minute" in detail.lower() or "tpm" in detail.lower():
+        text += ", а бесплатный Groq пропускает 6-12 тыс. токенов в минуту"
+    return (text + ". Выберите для роли модель другого провайдера (или добавьте запасную), "
+            f"либо встроенный движок. Ответ сервиса: {detail[:300]}")
+
+
 def anthropic_base(provider: str, base_url: str | None) -> str | None:
     """Where a key's Anthropic-format API lives, or None if the provider has none we know."""
     if provider in ANTHROPIC_BASES:
@@ -359,6 +369,14 @@ async def _forward(token: str, request: Request, path: str) -> Response:
             if (upstream.status_code == 404 and "model" in message.lower() and routes.more()
                     and await routes.advance("модель не найдена")):
                 continue  # e.g. a fallback model the aggregator no longer has
+            if upstream.status_code == 413:
+                # «request too large»: on Groq's free tier it is the per-minute token limit (TPM, 6-12k)
+                # smaller than one Claude Code request (system prompt + tools ≈ 15-25k tokens). Waiting
+                # will not help: another model takes the turn. Never pass 413 on as is: Claude Code
+                # shows it as «Request too large (max 32MB) ... images and attachments».
+                if routes.more() and await routes.advance("запрос больше лимита модели (413)"):
+                    continue
+                return _anthropic_error(400, "invalid_request_error", too_large_message(provider, model, message))
             kind = upstream.headers.get("content-type", "")
             if "json" in kind and not openai_mode:
                 return Response(data, status_code=upstream.status_code, media_type="application/json")

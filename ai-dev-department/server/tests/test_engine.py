@@ -483,3 +483,58 @@ def test_two_custom_aggregators_are_not_mixed(api, monkeypatch):
     groups = [p for p in api.get("/api/keys/models/all").json()["providers"] if p["provider"] == "custom"]
     assert {g["name"].split(" · ")[-1]: g["models"] for g in groups} == {
         "agg-a.example": ["cc/claude-opus-5-5"], "agg-b.example": ["deepseek-ai/DeepSeek-V4-Flash-0731"]}
+
+
+GROQ_413 = {"error": {"message": "Request too large for model `openai/gpt-oss-120b` in organization `org_x` service tier "
+                                 "`on_demand` on tokens per minute (TPM): Limit 8000, Requested 21342",
+                      "type": "tokens", "code": "rate_limit_exceeded"}}
+
+
+def test_a_request_over_the_models_tpm_goes_to_another_model(api, monkeypatch):
+    """Groq answers 413 when one request is bigger than the free tier's tokens per minute."""
+    seen, events, token = _limited_lead(api, monkeypatch, [{"provider": "openrouter", "model": "moonshotai/kimi-k3"}])
+    transport = proxy.HTTP_TRANSPORT
+
+    def upstream(request):
+        key = (request.headers.get("x-api-key") or request.headers["authorization"].split()[-1])
+        if key.endswith("1111"):
+            seen.append((str(request.url), key[-4:], None))
+            return httpx.Response(413, json=GROQ_413)
+        return transport.handler(request)
+
+    monkeypatch.setattr(proxy, "HTTP_TRANSPORT", httpx.MockTransport(upstream))
+    monkeypatch.setattr(proxy.key_pool, "has_available", _always_available)
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages",
+                     json={"model": "cc/claude-opus-5-5", "stream": True, "messages": HISTORY})
+        assert r.status_code == 200 and "продолжаю" in r.text
+        assert [k for _, k, _ in seen] == ["1111", "9999"]
+        assert events[0]["reason"] == "запрос больше лимита модели (413)"
+        keys = {k["tail"]: k for k in api.get("/api/keys").json()["keys"]}
+        assert keys["1111"]["status"] == "available"  # the key is fine, the request is too big for it
+    finally:
+        proxy.close_access(token)
+
+
+async def _always_available(*a, **kw):
+    return True
+
+
+def test_a_413_with_no_model_left_is_explained_not_passed_on(api, monkeypatch):
+    _add_key(api, "sk-groq-4444")
+    monkeypatch.setattr(proxy, "HTTP_TRANSPORT", httpx.MockTransport(lambda r: httpx.Response(413, json=GROQ_413)))
+
+    async def candidates(user_id):
+        return []
+
+    monkeypatch.setattr(proxy, "_candidates", candidates)
+    me = api.get("/api/auth/me").json()
+    token = proxy.open_access(proxy.RunAccess(user_id=me["id"], run_id=9, models={}, default_provider="custom"))
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json={"model": "x", "stream": True, "messages": []})
+        # not 413: Claude Code turns a 413 into «Request too large (max 32MB) ... images and attachments»
+        assert r.status_code == 400
+        msg = r.json()["error"]["message"]
+        assert "лимит" in msg and "6-12" in msg and "TPM" in msg
+    finally:
+        proxy.close_access(token)
