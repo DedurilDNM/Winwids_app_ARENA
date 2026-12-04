@@ -6,7 +6,7 @@ import { api } from "../api.js";
 import { roleName, t, tn } from "../i18n.js";
 import { closeAll, mi, openMenu, sep } from "../menu.js";
 import { composer } from "../composer.js";
-import { $, $$, confirmBox, diffHTML, diffLinesHTML, errorText, esc, h, ic, markdown, mmss, narrow, promptBox, saveBlob, sizeText, toast } from "../ui.js";
+import { $, $$, confirmBox, copyText, diffHTML, diffLinesHTML, errorText, esc, h, ic, markdown, mmss, narrow, promptBox, saveBlob, sizeText, toast } from "../ui.js";
 
 const KIND = { html: ["Прототип", "file-code"], image: ["Изображение", "image"], pdf: ["PDF", "file-text"], sheet: ["Таблица", "table"],
   document: ["Документ Word", "file-text"], slides: ["Презентация", "file-text"], text: ["Текст", "file-text"], file: ["Файл", "file"] };
@@ -16,6 +16,7 @@ const ATTACH_MARK = "\n\nПриложенные файлы (в папке про
 const Mascot = () => window.Mascot;
 const stIcon = (s) => (s === "ok" ? ic("check", "st") : s === "err" ? ic("x", "st") : ic("loader-circle", "st spin"));
 const delta = (a, d) => `<span class="delta"><span class="add">+${a || 0}</span>${d ? ` <span class="del">−${d}</span>` : ""}</span>`;
+const copyBtn = () => `<button type="button" class="ib muted" data-copy aria-label="${esc(t("Копировать"))}" data-tip="${esc(t("Копировать"))}">${ic("copy")}</button>`;
 const splitPath = (p) => { const i = p.lastIndexOf("/"); return `<span class="dir">${esc(p.slice(0, i + 1))}</span>${esc(p.slice(i + 1))}`; };
 
 // ------------------------------------------------------------------ new session
@@ -80,7 +81,22 @@ class Turn {
     this.startedAt = Date.parse(data.started_at || data.created_at) || Date.now();
     const [text, attached] = String(data.prompt).split(ATTACH_MARK);
     const names = (attached || "").split("\n").map((l) => l.replace(/^- /, "").trim()).filter(Boolean);
-    this.el = h(`<div class="turn" data-testid="turn" data-run="${data.id}"><div class="msg-user">${esc(text)}${names.length ? `<div class="user-files">${names.map((n) => `<span class="fchip">${ic("file", "icon--sm")}<span class="t">${esc(n)}</span></span>`).join("")}</div>` : ""}</div></div>`);
+    this.userText = text;
+    this.el = h(`<div class="turn" data-testid="turn" data-run="${data.id}"><div class="msg-user-wrap"><div class="msg-user">${esc(text)}${names.length ? `<div class="user-files">${names.map((n) => `<span class="fchip">${ic("file", "icon--sm")}<span class="t">${esc(n)}</span></span>`).join("")}</div>` : ""}</div><div class="msg-acts" data-copy-src="user">${copyBtn()}</div></div></div>`);
+    this.el.addEventListener("click", (e) => { const b = e.target.closest("[data-copy]"); if (b) this.copy(b); });
+  }
+
+  // the raw text (markdown) behind a copy button: the user's message or the lead's final answer
+  async copy(btn) {
+    const src = btn.closest("[data-copy-src]")?.dataset.copySrc;
+    const text = src === "user" ? this.userText : this.lastLeadRaw;
+    if (!text) return;
+    if (!(await copyText(text))) { toast(t("Не удалось скопировать"), { error: true }); return; }
+    clearTimeout(btn._t);
+    btn.innerHTML = ic("check");
+    btn.dataset.tip = t("Скопировано");
+    btn.classList.add("copied");
+    btn._t = setTimeout(() => { btn.innerHTML = ic("copy"); btn.dataset.tip = t("Копировать"); btn.classList.remove("copied"); }, 1500);
   }
 
   put(node) {
@@ -148,7 +164,7 @@ class Turn {
     }
     if (e.type === "text") {
       if (a) { a.body.appendChild(h(`<div class="msg-text">${markdown(d.text)}</div>`)); a.lastText = (d.text || "").trim(); }
-      else this.lastLeadText = this.put(h(`<div class="msg-text">${markdown(d.text)}</div>`));
+      else { this.lastLeadText = this.put(h(`<div class="msg-text">${markdown(d.text)}</div>`)); this.lastLeadRaw = d.text || ""; }
       return;
     }
     if (e.type === "todos" && e.agent_id === "lead") {
@@ -199,7 +215,10 @@ class Turn {
       const full = markdown(data.result);
       if (this.lastLeadText) this.lastLeadText.innerHTML = full;
       else this.lastLeadText = this.put(h(`<div class="msg-text">${full}</div>`));
+      this.lastLeadRaw = data.result;
     }
+    // a copy button under the final answer, as in Claude Desktop
+    if (this.lastLeadText && this.lastLeadRaw?.trim()) this.lastLeadText.after(h(`<div class="msg-acts msg-acts--lead" data-copy-src="lead">${copyBtn()}</div>`));
     if (data.error) this.note(t("Ход прерван: {e}", { e: data.error }), "circle-x", "err");
     else if (data.status === "stopped") this.note(t("Ход остановлен"), "square");
     try {
