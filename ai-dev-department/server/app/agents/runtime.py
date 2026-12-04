@@ -81,6 +81,10 @@ def system_prompt(spec: AgentSpec, ctx: ToolContext) -> str:
         "When you are done, answer without calling tools: a short report - what you did, which files changed, "
         "how you verified it, and anything left open. Be concrete.",
     ]
+    if "WebSearch" in spec.tools:
+        parts.append("For anything current or uncertain (news, versions, prices, APIs, errors) search with WebSearch"
+                     + (", read the pages you need with WebFetch" if "WebFetch" in spec.tools else "")
+                     + " and cite the URLs you used.")
     if ctx.skills is not None and ctx.skills.items and "Skill" in spec.tools:
         parts.append("Skills you can open with the Skill tool when a task matches the description:\n"
                      + ctx.skills.listing())

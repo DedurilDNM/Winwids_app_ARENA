@@ -1,4 +1,4 @@
-// Settings: API keys (the pool), Kaggle GPU accounts, models and roles, engine, GitHub, profile, language, the desktop app.
+// Settings: API keys (the pool), web search keys, Kaggle GPU accounts, models and roles, engine, GitHub, profile, language, the desktop app.
 
 import { api, auth } from "../api.js";
 import { lang, roleName, setLang, t } from "../i18n.js";
@@ -6,7 +6,7 @@ import { closeAll, mi, openMenu, sep } from "../menu.js";
 import { effortSubmenu, modelsSubmenu } from "../composer.js";
 import { $, $$, confirmBox, dialog, errorText, esc, ic, mmss, sizeText, sleep, toast } from "../ui.js";
 
-export const SECTIONS = [["keys", "Ключи API", "key-round"], ["kaggle", "Kaggle GPU", "server"], ["roles", "Модели и роли", "users"], ["engine", "Движок", "cpu"],
+export const SECTIONS = [["keys", "Ключи API", "key-round"], ["search", "Веб-поиск", "search"], ["kaggle", "Kaggle GPU", "server"], ["roles", "Модели и роли", "users"], ["engine", "Движок", "cpu"],
   ["github", "GitHub", "git-pull-request"], ["profile", "Профиль", "user"], ["lang", "Язык", "languages"], ["app", "Приложения", "monitor-smartphone"]];
 const ROLE_NOTE = { Orchestrator: "ведущий: разбирает задачу и раздаёт работу", Architect: "структура, решения, ADR", Coder: "пишет и правит код",
   Reviewer: "проверяет изменения", Tester: "тесты, проверки, скриншоты", Integrator: "собирает итог, коммиты, PR" };
@@ -26,6 +26,7 @@ export async function renderSettings(view, ctx, sec = "keys") {
   const timers = [];
   try {
     if (sec === "keys") await keys(box, timers);
+    if (sec === "search") await webSearch(box, timers);
     if (sec === "kaggle") await kaggle(box, timers);
     if (sec === "roles") await roles(box);
     if (sec === "engine") await engine(box);
@@ -132,6 +133,127 @@ export function addKey(providers, done, preset = {}) {
         toast(k.status === "available" ? t("Ключ проверен и добавлен") : t("Ключ добавлен, сейчас: {s}", { s: t(KEY_STATUS[k.status]?.[0] || k.status) }));
         close(true);
         done();
+      } catch (x) { err.textContent = errorText(x); submit.disabled = false; }
+    });
+  }, { width: 460 });
+}
+
+// ------------------------------------------------------------------ web search for the agents
+
+async function webSearch(box, timers) {
+  const services = await api.searchServices();
+  box.innerHTML = `<h1>${esc(t("Веб-поиск"))}</h1><p class="lead">${esc(t("Агенты ищут в интернете инструментом WebSearch через эти сервисы — по порядку списка. Ключ упёрся в лимит или не принят — поиск сразу уходит на следующий, а ключ сам вернётся после паузы. Когда не ответил ни один (или ключей нет) — DuckDuckGo."))}</p>
+    <div class="keys-sum"><span class="num" data-sum></span><span class="sp"></span><button type="button" class="btn btn--primary" data-add aria-haspopup="dialog" data-testid="search-add">${ic("plus")}${esc(t("Добавить ключ"))}</button></div>
+    <div class="rows" data-testid="search-keys"></div>
+    <div class="set-sec"><h3>${esc(t("Проверить поиск"))}</h3><form class="search-test" data-test><input class="input" data-q maxlength="400" required placeholder="${esc(t("Например: новости ИИ за неделю"))}" data-testid="search-query"><button type="submit" class="btn" data-testid="search-run">${ic("search")}${esc(t("Найти"))}</button></form><div class="search-out" data-out aria-live="polite"></div></div>
+    <div class="set-sec"><h3>${esc(t("Сервисы с бесплатным тарифом"))}</h3><div class="rows" data-testid="search-services">${services.map((s, i) => `<div class="srow"><span class="app-ic num">${i + 1}</span><div class="txt"><div class="t">${esc(s.name)}</div><div class="d">${esc(t(s.free))}</div></div><div class="ctl"><a class="btn btn--sm" href="${esc(s.keys_url)}" target="_blank" rel="noopener noreferrer">${esc(t(s.needs_key ? "Получить ключ" : "Как поставить"))} ${ic("external-link", "icon--xs")}</a><button type="button" class="btn btn--sm" data-add-svc="${esc(s.id)}">${ic("plus")}${esc(t("Добавить"))}</button></div></div>`).join("")}<div class="srow"><span class="app-ic">${ic("globe")}</span><div class="txt"><div class="t">DuckDuckGo</div><div class="d">${esc(t("без ключа: запасной вариант, на занятом сервере может попросить капчу"))}</div></div></div></div></div>`;
+  const list = $("[data-testid=search-keys]", box);
+  let data = { keys: [], summary: {} };
+  let fetchedAt = 0;
+  const paint = () => {
+    const s = data.summary;
+    $("[data-sum]", box).textContent = data.keys.length ? t("{n} ключей: {a} доступно · {l} на лимите · {i} с ошибкой", { n: data.keys.length, a: s.available || 0, l: s.limited || 0, i: s.invalid || 0 }) : t("Ключей нет: агенты ищут через DuckDuckGo");
+    const passed = (Date.now() - fetchedAt) / 1000;
+    list.innerHTML = data.keys.length ? data.keys.map((k) => `<div class="key-row" data-testid="search-key"><div class="who"><div class="t">${esc(k.service_name)} · ${esc(k.label)}</div><div class="d">${k.tail ? `<span class="mono">••••${esc(k.tail)}</span>` : `<span class="mono">${esc(k.base_url || "")}</span>`} · ${esc(k.reason || t("запросов: {n}", { n: k.requests }))}</div></div><div class="state">${pill(k.status)}<span class="when">${k.retry_in != null ? `${esc(t("снова через"))} <b>${mmss(Math.max(0, k.retry_in - passed))}</b>` : ""}</span></div><span class="ctl"><button type="button" class="btn btn--sm" data-check="${k.id}">${esc(t("Проверить"))}</button><button type="button" class="ib muted" data-menu="${k.id}" aria-label="${esc(t("Действия с ключом"))}" aria-haspopup="menu" aria-expanded="false">${ic("ellipsis")}</button></span></div>`).join("")
+      : `<div class="srow"><div class="txt"><div class="t">${esc(t("Ключей поиска нет"))}</div><div class="d">${esc(t("Добавьте Tavily или другой сервис ниже — бесплатных тарифов хватает на тысячи поисков в месяц."))}</div></div></div>`;
+  };
+  const load = async () => { data = await api.listSearchKeys(); fetchedAt = Date.now(); paint(); };
+  const first = load();
+  timers.push(setInterval(() => load().catch(() => {}), 15000));
+  timers.push(setInterval(() => $$(".key-row .when b", box).length && paint(), 1000));
+
+  $("[data-test]", box).addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const out = $("[data-out]", box);
+    const btn = $("[data-test] [type=submit]", box);
+    btn.disabled = true;
+    out.innerHTML = `<div class="muted small">${ic("loader-circle", "spin")} ${esc(t("Ищу…"))}</div>`;
+    try {
+      const r = await api.testSearch($("[data-q]", box).value.trim());
+      const skipped = r.tried.filter((x) => x.kind !== "empty").map((x) => `${x.name}${x.label ? ` (${x.label})` : ""}: ${x.error}`);
+      const head = r.ok ? t("Ответил {s}: результатов {n}", { s: r.service_name, n: r.results.length }) : t("Поиск не удался");
+      out.innerHTML = `<p class="small ${r.ok ? "" : "err-text"}" data-testid="search-answer"><b>${esc(head)}</b>${skipped.length ? ` · ${esc(t("пропущены"))}: ${esc(skipped.join("; "))}` : ""}</p>${r.results.length ? `<div class="rows">${r.results.map((x) => `<div class="srow srow--col"><a href="${esc(x.url)}" target="_blank" rel="noopener noreferrer" class="t">${esc(x.title || x.url)}</a><div class="d muted small mono">${esc(x.url)}</div>${x.snippet || x.date ? `<div class="d small">${esc([x.date, x.snippet].filter(Boolean).join(" · "))}</div>` : ""}</div>`).join("")}</div>` : ""}`;
+    } catch (err) { out.innerHTML = `<p class="small err-text">${esc(errorText(err))}</p>`; } finally { btn.disabled = false; }
+    load().catch(() => {});
+  });
+
+  box.addEventListener("click", async (e) => {
+    const chk = e.target.closest("[data-check]");
+    if (chk) {
+      chk.disabled = true;
+      chk.innerHTML = `${ic("loader-circle", "spin")}${esc(t("Проверяю"))}`;
+      try { const r = await api.checkSearchKey(Number(chk.dataset.check)); toast(r.ok ? t("Ключ работает") : t("Проверка: {r}", { r: r.reason || r.outcome }), { error: !r.ok }); } catch (err) { toast(errorText(err), { error: true }); }
+      await load();
+      return;
+    }
+    const m = e.target.closest("[data-menu]");
+    if (m) {
+      const k = data.keys.find((x) => x.id === Number(m.dataset.menu));
+      openMenu(m, mi({ icon: k.status === "disabled" ? "play" : "square", label: k.status === "disabled" ? t("Включить") : t("Выключить"), cmd: "toggle" }) + sep
+        + mi({ icon: "trash-2", html: `<span class="err-text">${esc(t("Удалить ключ"))}</span>`, label: "delete", cmd: "del" }), {
+        placement: "bottom", align: "end", width: 220, label: t("Действия с ключом"),
+        onSelect: async (cmd) => {
+          closeAll(false);
+          try {
+            if (cmd === "toggle") await api.updateSearchKey(k.id, { disabled: k.status !== "disabled" });
+            if (cmd === "del") {
+              if (!(await confirmBox(t("Удалить ключ?"), `${k.service_name} · ${k.label}${k.tail ? ` ••••${k.tail}` : ""}`, t("Удалить")))) return;
+              await api.deleteSearchKey(k.id);
+            }
+            await load();
+          } catch (err) { toast(errorText(err), { error: true }); }
+        },
+      });
+      return;
+    }
+    const svc = e.target.closest("[data-add-svc]");
+    if (svc) return addSearchKey(services, load, svc.dataset.addSvc);
+    if (e.target.closest("[data-add]")) addSearchKey(services, load);
+  });
+  await first;
+}
+
+/** The «add a search key» dialog; `service`: the one to start with. */
+function addSearchKey(services, done, service = "") {
+  dialog(t("Ключ веб-поиска"), (body, close) => {
+    let svc = services.some((s) => s.id === service) ? service : services[0]?.id;
+    body.innerHTML = `<form class="dlg-form"><label class="lbl">${esc(t("Сервис"))}<button type="button" class="selbtn selbtn--full" data-svc aria-haspopup="menu" aria-expanded="false" data-testid="search-service"><span></span>${ic("chevrons-up-down")}</button></label>
+      <p class="small" data-free></p>
+      <label class="lbl" data-key-wrap>${esc(t("Ключ"))}<input class="input input--full mono" type="password" autocomplete="off" data-key data-testid="search-secret"></label>
+      <label class="lbl" data-base-wrap hidden>${esc(t("Адрес SearXNG"))}<input class="input input--full mono" data-base placeholder="https://searx.example.com"></label>
+      <label class="lbl">${esc(t("Название (необязательно)"))}<input class="input input--full" data-label maxlength="80"></label>
+      <p class="muted small">${esc(t("Ключ проверяется одним поиском и хранится зашифрованным; виден только по последним 4 символам."))}</p>
+      <div class="dlg-acts"><span class="pop-err err-text"></span><button type="button" class="btn" data-no>${esc(t("Отмена"))}</button><button type="submit" class="btn btn--primary" data-testid="search-submit">${esc(t("Проверить и добавить"))}</button></div></form>`;
+    const sync = () => {
+      const s = services.find((x) => x.id === svc);
+      $("[data-svc] span", body).textContent = s?.name || "";
+      $("[data-free]", body).innerHTML = s ? `${esc(t(s.free))} · <a href="${esc(s.keys_url)}" target="_blank" rel="noopener noreferrer">${esc(t(s.needs_key ? "Где взять ключ" : "Как поставить"))} ${ic("external-link", "icon--xs")}</a>` : "";
+      $("[data-key-wrap]", body).hidden = !s?.needs_key;
+      $("[data-key]", body).required = Boolean(s?.needs_key);
+      $("[data-key]", body).placeholder = s?.key_hint || "";
+      $("[data-base-wrap]", body).hidden = !s?.needs_base_url;
+      $("[data-base]", body).required = Boolean(s?.needs_base_url);
+    };
+    sync();
+    $("[data-svc]", body).addEventListener("click", (e) => {
+      openMenu(e.currentTarget, services.map((s) => mi({ label: s.name, radio: true, checked: s.id === svc, cmd: "s", arg: s.id })).join(""), {
+        placement: "bottom", align: "start", width: 280, label: t("Сервис"),
+        onSelect: (cmd, arg) => { svc = arg; sync(); },
+      });
+    });
+    $("[data-no]", body).onclick = () => close();
+    $("form", body).addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const err = $(".pop-err", body);
+      const submit = $("[type=submit]", body);
+      err.textContent = t("Проверяю ключ…");
+      submit.disabled = true;
+      try {
+        const s = services.find((x) => x.id === svc);
+        const k = await api.addSearchKey({ service: svc, key: s.needs_key ? $("[data-key]", body).value.trim() : "", label: $("[data-label]", body).value.trim(), base_url: s.needs_base_url ? $("[data-base]", body).value.trim() : null });
+        toast(k.status === "available" ? t("Ключ проверен и добавлен") : t("Ключ добавлен, сейчас: {s}", { s: t(KEY_STATUS[k.status]?.[0] || k.status) }));
+        close(true);
+        done().catch(() => {});
       } catch (x) { err.textContent = errorText(x); submit.disabled = false; }
     });
   }, { width: 460 });
@@ -368,7 +490,7 @@ async function roles(box) {
   await first;
 }
 
-const TOOLS = ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "WebFetch", "TodoWrite", "Skill", "SendFile", "Screenshot", "Task"];
+const TOOLS = ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "WebSearch", "WebFetch", "TodoWrite", "Skill", "SendFile", "Screenshot", "Task"];
 
 function editRole(r, skills, save) {
   dialog(roleName(r.role), (body, close) => {

@@ -12,8 +12,8 @@ strongest model of a provider with a free key: same conversation, the turn goes 
 The token is random, lives only while its run does, and is the only way in: no user
 session, no key is ever given to Claude Code.
 
-Two more callbacks for the engine's MCP tools live under the same token:
-POST /aidd/sendfile and /aidd/screenshot (see app/engine/mcp_server.py).
+The callbacks of the engine's MCP tools live under the same token:
+POST /aidd/sendfile, /aidd/screenshot and /aidd/websearch (see app/engine/mcp_server.py).
 """
 
 from __future__ import annotations
@@ -636,3 +636,18 @@ async def screenshot(token: str, request: Request) -> dict:
     text, is_error = await run_tool(ctx, "Screenshot", {k: args[k] for k in ("path", "viewport", "full_page") if k in args})
     images = [{"mime": kind, "data": data} for kind, data in getattr(text, "images", [])]
     return {"text": str(text), "is_error": is_error, "images": images}
+
+
+@router.post("/{token}/aidd/websearch")
+async def websearch(token: str, request: Request) -> dict:
+    """The run's user's search keys with failover, DuckDuckGo last (app/websearch)."""
+    access = _access(token)
+    args = await request.json()
+    from app.websearch.search import web_search
+
+    try:
+        n = int(args.get("max_results") or 8)
+    except (TypeError, ValueError):
+        n = 8
+    out = await web_search(access.user_id, str(args.get("query") or ""), max_results=n, recency=args.get("recency"))
+    return {"text": out.text(), "is_error": not out.ok}

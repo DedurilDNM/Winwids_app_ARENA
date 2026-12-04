@@ -184,3 +184,12 @@ a.btn:hover { text-decoration: none; }
 .linkbar { position: fixed; left: 50%; top: calc(var(--titlebar-h) + env(safe-area-inset-top, 0px) + 8px); transform: translateX(-50%); z-index: 95; display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: var(--r-md); background: var(--surface); border: 1px solid var(--border-strong); box-shadow: var(--shadow-pop); font-size: var(--fs-sm); color: var(--text); }
 .linkbar .icon { color: var(--warn); }
 .warn-text { color: var(--warn); }
+
+/* settings → web search */
+.search-test { display: flex; gap: var(--s2); }
+.search-test .input { flex: 1; min-width: 0; }
+.search-out { margin-top: var(--s3); }
+.search-out > p { margin: 0 0 var(--s2); overflow-wrap: anywhere; }
+.search-out .srow--col { gap: 2px; min-height: 0; }
+.search-out .srow--col .t { font-weight: 500; overflow-wrap: anywhere; }
+.search-out .mono { overflow-wrap: anywhere; }

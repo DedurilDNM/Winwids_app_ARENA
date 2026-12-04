@@ -41,6 +41,7 @@ from app.api import keys as keys_api
 from app.api import probe as probe_api
 from app.api import projects as projects_api
 from app.api import radar as radar_api
+from app.api import search as search_api
 from app.api import vnc as vnc_api
 from app.api import ws as ws_api
 from app.config import get_settings
@@ -343,6 +344,7 @@ app.include_router(calibrate_api.router)
 app.include_router(keys_api.router)
 app.include_router(kaggle_api.router)
 app.include_router(radar_api.router)
+app.include_router(search_api.router)
 app.include_router(department_api.router)
 app.include_router(chats_api.router)
 app.include_router(engine_proxy.router)

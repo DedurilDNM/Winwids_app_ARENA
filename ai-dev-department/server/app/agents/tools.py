@@ -1,4 +1,4 @@
-"""Agent tools, like Claude Code's: Read, Write, Edit, Glob, Grep, Bash, WebFetch,
+"""Agent tools, like Claude Code's: Read, Write, Edit, Glob, Grep, Bash, WebSearch, WebFetch,
 TodoWrite, Skill, Task. Every file tool stays inside the run's workspace (skill
 folders are readable too); Bash runs in the workspace with a time limit, a capped
 output and an environment without the server's secrets (inside `bwrap` when the
@@ -47,6 +47,7 @@ class ToolContext:
     emit: Callable[[dict], Awaitable[None]] | None = None
     bash_timeout: float = 120.0
     sandbox: str = "auto"  # auto | bwrap | off
+    user_id: int | None = None  # whose search keys WebSearch uses
 
 
 @dataclass
@@ -308,6 +309,22 @@ async def _webfetch(ctx: ToolContext, a: dict) -> str:
     return _cap(f"[{resp.status_code}] {resp.url}\n\n{text}", 50_000)
 
 
+async def _websearch(ctx: ToolContext, a: dict) -> str:
+    from app.websearch.search import web_search
+
+    query = str(a.get("query") or "").strip()
+    if not query:
+        raise ToolError("query is required")
+    try:
+        n = int(a.get("max_results") or 8)
+    except (TypeError, ValueError):
+        n = 8
+    out = await web_search(ctx.user_id, query, max_results=n, recency=a.get("recency"))
+    if not out.ok:
+        raise ToolError(out.text())
+    return out.text()
+
+
 async def _todo(ctx: ToolContext, a: dict) -> str:
     todos = a.get("todos")
     if not isinstance(todos, list):
@@ -416,6 +433,12 @@ TOOLS: dict[str, Tool] = {t.name: t for t in (
     Tool("Bash", "Run a shell command in the project folder (build, tests, git, package managers). It has a time "
          "limit; output is shortened when long. No interactive commands.",
          _schema({"command": {"type": "string"}, "timeout": {"type": "number"}}, ["command"]), _bash),
+    Tool("WebSearch", "Search the web: returns titles, URLs, dates and snippets of the top results; then read the "
+         "pages you need with WebFetch. Use it for anything current or uncertain (news, versions, prices, docs, "
+         "errors). Write the query like in a search engine; for recent news set recency.",
+         _schema({"query": {"type": "string"},
+                  "max_results": {"type": "integer", "description": "1-15, default 8"},
+                  "recency": {"type": "string", "enum": ["day", "week", "month", "year"]}}, ["query"]), _websearch),
     Tool("WebFetch", "Download a web page or file by URL and return its text.",
          _schema({"url": {"type": "string"}}, ["url"]), _webfetch),
     Tool("TodoWrite", "Keep your plan as a checklist: send the whole list each time "
@@ -485,7 +508,7 @@ def describe_call(name: str, args: dict) -> str:
     if not isinstance(args, dict):
         return ""
     args = {k: v for k, v in args.items() if not k.startswith("__")}
-    for key in ("path", "pattern", "command", "url", "name", "role"):
+    for key in ("path", "pattern", "command", "url", "query", "name", "role"):
         if args.get(key):
             value = str(args[key]).replace("\n", " ")
             return value[:160]

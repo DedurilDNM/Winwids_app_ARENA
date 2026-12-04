@@ -4,6 +4,8 @@
               a document to download).
 - Screenshot: look at an HTML page of the project (desktop and phone) - the pictures come
               back to the model.
+- WebSearch:  search the web with the user's search services (Tavily, Exa, Brave …) and
+              failover between them; DuckDuckGo when none answers (app/websearch).
 
 It runs inside the sandbox next to Claude Code (python3 -I, the standard library only) and
 does the work through the server: POST AIDD_URL/<token>/aidd/<tool>. Protocol: MCP over
@@ -36,6 +38,17 @@ TOOLS = [
          "viewport": {"type": "string", "enum": ["both", "desktop", "phone"]},
          "full_page": {"type": "boolean", "description": "the whole page (up to 3 screens), not one screen"}},
          "required": ["path"]}},
+    {"name": "WebSearch",
+     "description": "Search the web. Returns titles, URLs, dates and snippets of the top results; then read the "
+                    "pages you need with WebFetch. Use it for anything current or that you are not sure of: news, "
+                    "versions, prices, docs, errors. Write the query like in a search engine (keywords, the "
+                    "product name, the year); for recent news set recency.",
+     "inputSchema": {"type": "object", "properties": {
+         "query": {"type": "string", "description": "the search query"},
+         "max_results": {"type": "integer", "minimum": 1, "maximum": 15, "description": "default 8"},
+         "recency": {"type": "string", "enum": ["day", "week", "month", "year"],
+                     "description": "only pages from the last day / week / month / year"}},
+         "required": ["query"]}},
 ]
 
 
@@ -56,7 +69,7 @@ def handle(msg):
     if method == "tools/call":
         params = msg.get("params") or {}
         name, args = params.get("name"), params.get("arguments") or {}
-        if name not in ("SendFile", "Screenshot"):
+        if name not in ("SendFile", "Screenshot", "WebSearch"):
             return {"content": [{"type": "text", "text": f"unknown tool {name}"}], "isError": True}
         try:
             out = call_server(name, args)

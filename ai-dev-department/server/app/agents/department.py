@@ -30,9 +30,11 @@ from app.models import ACCOUNT_ROLES, AgentRole, AgentRun, AgentRunEvent, ApiKey
 logger = logging.getLogger(__name__)
 
 ROLE_TOOLS = {
-    "Orchestrator": ["Read", "Glob", "Grep", "TodoWrite", "Task", "Skill", "SendFile", "Screenshot"],
-    "Architect": ["Read", "Write", "Edit", "Glob", "Grep", "WebFetch", "Skill", "TodoWrite", "SendFile", "Screenshot"],
-    "Coder": ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "WebFetch", "Skill", "TodoWrite", "SendFile", "Screenshot"],
+    "Orchestrator": ["Read", "Glob", "Grep", "TodoWrite", "Task", "Skill", "SendFile", "Screenshot", "WebSearch"],
+    "Architect": ["Read", "Write", "Edit", "Glob", "Grep", "WebSearch", "WebFetch", "Skill", "TodoWrite", "SendFile",
+                  "Screenshot"],
+    "Coder": ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "WebSearch", "WebFetch", "Skill", "TodoWrite", "SendFile",
+              "Screenshot"],
     "Reviewer": ["Read", "Glob", "Grep", "Bash", "Skill", "Screenshot"],
     "Tester": ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "Skill", "SendFile", "Screenshot"],
     "Integrator": ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "Skill", "TodoWrite", "SendFile", "Screenshot"],
@@ -158,7 +160,7 @@ async def _run_node(st: RunState, role: str, prompt: str, agent_id: str, parent:
                       emit=emit, spawn=spawn if can_spawn else None,
                       reserve=(lambda: st.child_id(agent_id)) if can_spawn else None,
                       bash_timeout=float(_s("AGENT_BASH_TIMEOUT_SECONDS", 120)),
-                      sandbox=str(_s("AGENT_BASH_SANDBOX", "auto")))
+                      sandbox=str(_s("AGENT_BASH_SANDBOX", "auto")), user_id=st.user_id)
     ctx.available_roles = [r for r in st.specs if r != role]
 
     async def on_wait(provider: str) -> None:
