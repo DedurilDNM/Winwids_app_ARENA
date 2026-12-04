@@ -538,3 +538,92 @@ def test_a_413_with_no_model_left_is_explained_not_passed_on(api, monkeypatch):
         assert "лимит" in msg and "6-12" in msg and "TPM" in msg
     finally:
         proxy.close_access(token)
+
+
+def test_the_auto_fallback_skips_a_provider_too_small_for_the_request(api, monkeypatch):
+    """«все ключи в лимите» on the lead, and Groq free (≤12k tokens a request) must not take a Claude Code turn."""
+    monkeypatch.setattr(proxy, "_LEARNED_CAPS", {})
+    seen, events, token = _limited_lead(api, monkeypatch, [])
+
+    async def candidates(user_id):
+        return [{"provider": "groq", "model": "qwen/qwen3.8-27b", "score": 85},
+                {"provider": "openrouter", "model": "big/strong-pro", "score": 80}]
+
+    async def available(user_id, provider, model=None):
+        return provider != "custom"
+
+    monkeypatch.setattr(proxy, "_candidates", candidates)
+    monkeypatch.setattr(proxy.key_pool, "has_available", available)
+    big = [{"role": "user", "content": "x" * 80_000}]  # ~20k tokens, like Claude Code's «привет»
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json={"model": "cc/claude-opus-5-5", "stream": True, "messages": big})
+        assert r.status_code == 200 and "продолжаю" in r.text
+        assert events[0]["to"] == "openrouter:big/strong-pro"
+    finally:
+        proxy.close_access(token)
+
+
+def test_a_413_on_the_auto_picked_model_teaches_its_limit_and_picks_another(api, monkeypatch):
+    monkeypatch.setattr(proxy, "_LEARNED_CAPS", {})
+    monkeypatch.setattr(proxy.get_settings(), "ENGINE_PROVIDER_TOKEN_CAPS", "")
+    seen, events, token = _limited_lead(api, monkeypatch, [])
+    _add_key(api, "gsk_groq-5555", provider="groq")
+    transport = proxy.HTTP_TRANSPORT
+
+    def upstream(request):
+        if "groq" in str(request.url):
+            seen.append((str(request.url), "5555", None))
+            return httpx.Response(413, json=GROQ_413)
+        return transport.handler(request)
+
+    async def candidates(user_id):
+        return [{"provider": "groq", "model": "qwen/qwen3.8-27b", "score": 85},
+                {"provider": "openrouter", "model": "big/strong-pro", "score": 80}]
+
+    async def available(user_id, provider, model=None):
+        return provider != "custom"
+
+    monkeypatch.setattr(proxy, "HTTP_TRANSPORT", httpx.MockTransport(upstream))
+    monkeypatch.setattr(proxy, "_candidates", candidates)
+    monkeypatch.setattr(proxy.key_pool, "has_available", available)
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages",
+                     json={"model": "cc/claude-opus-5-5", "stream": True, "messages": [{"role": "user", "content": "x" * 80_000}]})
+        assert r.status_code == 200 and "продолжаю" in r.text
+        assert [e["to"] for e in events] == ["groq:qwen/qwen3.8-27b", "openrouter:big/strong-pro"]
+        assert proxy.token_cap("groq") == 8000  # from Groq's «Limit 8000»
+    finally:
+        proxy.close_access(token)
+
+
+def test_arena_is_a_provider_claude_code_reaches_directly():
+    from app.agents.providers import PROVIDERS
+
+    assert PROVIDERS["arena"].default_model == "coding-router-preview"
+    assert proxy.anthropic_base("arena", None) == "https://api.arena.ai"
+
+
+def test_a_413_after_the_fallback_never_reaches_claude_code_as_413(api, monkeypatch):
+    """The case from the chat: custom keys limited -> groq picked -> 413. Claude Code turns any 413
+    into «Request too large (max 32MB)», so the proxy must answer something else."""
+    monkeypatch.setattr(proxy, "_LEARNED_CAPS", {})
+    monkeypatch.setattr(proxy.get_settings(), "ENGINE_PROVIDER_TOKEN_CAPS", "")
+    seen, events, token = _limited_lead(api, monkeypatch, [])
+    _add_key(api, "gsk_groq-6666", provider="groq")
+    monkeypatch.setattr(proxy, "HTTP_TRANSPORT", httpx.MockTransport(lambda r: httpx.Response(413, json=GROQ_413)))
+
+    async def candidates(user_id):
+        return [{"provider": "groq", "model": "qwen/qwen3.8-27b", "score": 85}]
+
+    async def available(user_id, provider, model=None):
+        return provider == "groq"
+
+    monkeypatch.setattr(proxy, "_candidates", candidates)
+    monkeypatch.setattr(proxy.key_pool, "has_available", available)
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages",
+                     json={"model": "cc/claude-opus-5-5", "stream": True, "messages": [{"role": "user", "content": "привет"}]})
+        assert r.status_code == 400 and "лимит" in r.json()["error"]["message"]
+        assert [e["to"] for e in events] == ["groq:qwen/qwen3.8-27b"]
+    finally:
+        proxy.close_access(token)
