@@ -367,6 +367,9 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
     if s.ENGINE_DISABLE_BETAS:
         env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
 
+    if chat is not None and not resume:
+        # kept before the start: if the server dies mid-turn, the continued turn resumes this conversation
+        await _save_session(chat.id, session)
     parse = _Parse(emit, lead_role, lead.model, session_id=session)
     await emit("lead", {"type": "agent_start", "role": lead_role, "parent": None, "description": "Claude Code",
                         "provider": lead.provider, "model": lead.model})
