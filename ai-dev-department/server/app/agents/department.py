@@ -267,6 +267,19 @@ def _lead_spec(specs: dict[str, AgentSpec], lead: str, mode: str, model: str | N
     return spec.role, spec
 
 
+async def _own_provider(user_id: int, spec: AgentSpec) -> AgentSpec:
+    """«custom:coding-router-preview» picked while Arena was a «Свой» key: the model is the default of
+    a provider the user now has its own key for -> run it there, not on whatever «custom» aggregator
+    happens to answer (the Qwen front answers any model name, slowly)."""
+    if spec.provider != "custom":
+        return spec
+    for pid, prov in PROVIDERS.items():
+        if pid != "custom" and prov.default_model == spec.model and await key_pool.has_available(user_id, pid, spec.model):
+            logger.info("Model %s is %s's own: running it there, not on a «custom» key", spec.model, prov.name)
+            return dataclasses.replace(spec, provider=pid)
+    return spec
+
+
 async def execute(run_id: int, resume: bool = False) -> None:
     """Run a stored job to the end (status, result, tokens and snapshots saved).
     resume: the run was cut off by a server restart and continues in the same workspace."""
@@ -319,6 +332,8 @@ async def execute(run_id: int, resume: bool = False) -> None:
         role, spec = _lead_spec(st.specs, lead, mode, model, effort)
         if spec is None:
             raise LLMError("request", "No working model found: add a key to the pool, or set the role by hand")
+        spec = await _own_provider(user_id, spec)
+        logger.info("Run %s: lead %s on %s:%s (mode %s)", run_id, role, spec.provider, spec.model, mode)
         from app.engine import claude_code
 
         if await claude_code.should_use(await _user_engine(user_id), spec):
