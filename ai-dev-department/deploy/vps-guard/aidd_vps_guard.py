@@ -14,6 +14,8 @@ Instabox VM itself is paused, stopped or frozen. This guard looks from outside:
      REBOOT_COOLDOWN_MIN). Chat turns cut off by the restart continue by themselves (AUTO_RESUME_INTERRUPTED).
 
 It opens no ports and changes no firewall or network settings: only outgoing HTTPS (safe next to a VPN).
+A Tailscale address (*.ts.net, tailnet only) cannot be opened from the VPS: then the same check runs on the
+VM itself through the API (CHECK_FROM=vm; auto for *.ts.net), so the VPS does not have to join the tailnet.
 Config: /etc/aidd-vps-guard.env (IB_KEY, IB_MACHINE optional, AIDD_URL). Log: journalctl -t aidd-vps-guard
 """
 from __future__ import annotations
@@ -23,6 +25,7 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 
@@ -117,11 +120,40 @@ def internet_ok() -> bool:
 
 
 # what runs on the VM when its public address is down: the app if its own /health fails, and both tunnel copies
+# what runs on the VM when its public address is down: the app if its own /health fails, then whatever carries
+# the address: the Cloudflare tunnel copies, or Caddy + Tailscale
 FIX_CMD = ("ok=0; curl -fsS -m 15 http://127.0.0.1:8000/health >/dev/null 2>&1 && ok=1; "
            "[ $ok = 1 ] || sudo systemctl restart aidd; "
-           "for u in cloudflared-aidd-2 cloudflared-aidd cloudflared; do "
+           "for u in cloudflared-aidd-2 cloudflared-aidd cloudflared caddy tailscaled; do "
            "systemctl cat $u >/dev/null 2>&1 && sudo systemctl restart $u && sleep 3; done; "
            "echo app_was_ok=$ok")
+
+
+def site_root(url: str) -> str:
+    """https://host/app/ (the address of the UI) -> https://host: /health is at the root."""
+    parts = urllib.parse.urlsplit(url.strip())
+    return f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else url.strip().rstrip("/")
+
+
+def check_from_vm(url: str) -> bool:
+    how = cfg("CHECK_FROM", "auto")
+    host = urllib.parse.urlsplit(url).hostname or ""
+    return how == "vm" or (how == "auto" and host.endswith(".ts.net"))
+
+
+def site_code(url: str, mid: str | None) -> tuple[int, bool | None]:
+    """HTTP code of url/health and whether the VM ran a command (None: not asked)."""
+    if not check_from_vm(url):
+        return http_code(f"{url}/health"), None
+    if not mid:
+        return 0, None
+    cmd = f"curl -s -o /dev/null -w '%{{http_code}}' -m 20 '{url}/health'"
+    st, b = api("POST", f"/v1/machines/{mid}/exec", {"cmd": cmd, "timeoutSeconds": 40, "noHistory": True},
+                timeout=70)
+    if st != 200:
+        return 0, False
+    out = (b.get("stdout") or "").strip()
+    return (int(out) if out.isdigit() else 0), True
 
 
 def run_once(now: float | None = None) -> dict:
@@ -130,7 +162,7 @@ def run_once(now: float | None = None) -> dict:
     fails_fix = int(cfg("FAILS_BEFORE_FIX", "3"))
     fails_reboot = int(cfg("FAILS_BEFORE_REBOOT", "6"))
     reboot_cool = 60 * float(cfg("REBOOT_COOLDOWN_MIN", "20"))
-    url = cfg("AIDD_URL").rstrip("/")
+    url = site_root(cfg("AIDD_URL"))
     mid = machine_id(state) if cfg("IB_KEY") else None
     m: dict = {}
     if mid:
@@ -188,7 +220,9 @@ def run_once(now: float | None = None) -> dict:
     if now - float(state.get("woken_at", 0)) < 180:  # the VM is just back: AIDD needs a moment
         save_state(state)
         return state
-    code = http_code(f"{url}/health")
+    code, ran = site_code(url, mid)
+    if ran is not None:
+        exec_ok = ran
     if code == 200:
         if state.get("fails"):
             log(f"{url} is back (after {state['fails']} failed checks)")

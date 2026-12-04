@@ -96,3 +96,30 @@ def test_the_site_back_resets_the_count(guard):
     guard.run_once(NOW + 60)
     guard.site = 200
     assert guard.run_once(NOW + 120)["fails"] == 0
+
+
+def test_a_tailscale_address_is_checked_from_the_vm(guard, monkeypatch):
+    monkeypatch.setenv("AIDD_URL", "https://instabox-x.tail1.ts.net/app/")
+    seen = []
+
+    def api(method, path, body=None, timeout=60):
+        if method == "GET":
+            return 200, {"state": "running"}
+        seen.append((body or {}).get("cmd"))
+        return 200, {"stdout": "502" if "health" in (body or {}).get("cmd", "") else ""}
+
+    monkeypatch.setattr(guard, "api", api)
+    monkeypatch.setattr(guard, "http_code", lambda url, timeout=25: 200)  # the VPS itself is online
+    for i in range(3):
+        state = guard.run_once(NOW + 60 * i)
+    assert any(c and "curl" in c and "https://instabox-x.tail1.ts.net/health" in c for c in seen)
+    assert state["fails"] == 3 and any(c and "systemctl restart aidd" in c and "tailscaled" in c for c in seen)
+
+
+def test_a_dead_vm_behind_tailscale_is_rebooted(guard, monkeypatch):
+    monkeypatch.setenv("AIDD_URL", "https://instabox-x.tail1.ts.net/app/")
+    monkeypatch.setenv("KEEP_AWAKE", "0")
+    guard.exec_status = 502
+    for i in range(6):
+        guard.run_once(NOW + 60 * i)
+    assert posts(guard)[-2:] == ["stop", "start"]
