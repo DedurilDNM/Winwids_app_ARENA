@@ -704,3 +704,75 @@ def test_a_limited_arena_key_still_takes_the_arena_model(api):
     me = api.get("/api/auth/me").json()
     got = asyncio.run(department._own_provider(me["id"], AgentSpec(role="Coder", provider="custom", model="coding-router-preview")))
     assert got.provider == "arena"
+
+
+ARENA_400 = {"type": "error", "error": {"type": "invalid_request_error",
+                                        "message": "The model request failed. Contact support with the request ID for details."}}
+
+
+def _arena_run(api, monkeypatch, fails):
+    _add_key(api, "arena-key-4321", provider="arena")
+    sent = []
+
+    def upstream(request):
+        body = json.loads(request.content)
+        sent.append(body)
+        if fails(body):
+            return httpx.Response(400, json=ARENA_400, headers={"x-arena-trace-id": "t-1"})
+        return httpx.Response(200, content=_sse("ok"), headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(proxy, "HTTP_TRANSPORT", httpx.MockTransport(upstream))
+    me = api.get("/api/auth/me").json()
+    access = proxy.RunAccess(user_id=me["id"], run_id=21, models={"coding-router-preview": "arena"}, default_provider="arena")
+    return sent, access, proxy.open_access(access)
+
+
+SCREENSHOT_HISTORY = [
+    {"role": "user", "content": "сделай страницу"},
+    {"role": "assistant", "content": [{"type": "thinking", "thinking": "…", "signature": "sig-of-another-model"},
+                                      {"type": "tool_use", "id": "toolu_9", "name": "mcp__aidd__Screenshot", "input": {"path": "index.html"}}]},
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_9", "content": [
+        {"type": "text", "text": "desktop"}, {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}]}]},
+    {"role": "assistant", "content": [{"type": "text", "text": "готово"}]},
+    {"role": "user", "content": "продолжай"},
+]
+
+
+def _has(body, kind):
+    return kind in json.dumps(body["messages"])
+
+
+def test_arenas_model_request_failed_is_retried_without_thinking_blocks(api, monkeypatch):
+    sent, access, token = _arena_run(api, monkeypatch, lambda b: _has(b, '"thinking"'))
+    try:
+        body = {"model": "coding-router-preview", "stream": True, "messages": SCREENSHOT_HISTORY,
+                "thinking": {"type": "enabled", "budget_tokens": 2000}}
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json=body)
+        assert r.status_code == 200 and "ok" in r.text
+        assert len(sent) == 2 and "thinking" not in sent[1] and _has(sent[1], '"image"')  # images stay
+        assert access.sanitize == 1
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json=body)  # the rest of the run: right away
+        assert r.status_code == 200 and len(sent) == 3
+    finally:
+        proxy.close_access(token)
+
+
+def test_then_without_older_images(api, monkeypatch):
+    sent, access, token = _arena_run(api, monkeypatch, lambda b: _has(b, '"image"'))
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages",
+                     json={"model": "coding-router-preview", "stream": True, "messages": SCREENSHOT_HISTORY})
+        assert r.status_code == 200 and len(sent) == 3
+        assert "left out of the history" in json.dumps(sent[2]["messages"])
+    finally:
+        proxy.close_access(token)
+
+
+def test_a_failure_that_stays_is_passed_on(api, monkeypatch):
+    sent, access, token = _arena_run(api, monkeypatch, lambda b: True)
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages",
+                     json={"model": "coding-router-preview", "stream": True, "messages": SCREENSHOT_HISTORY})
+        assert r.status_code == 400 and len(sent) == 3
+    finally:
+        proxy.close_access(token)
