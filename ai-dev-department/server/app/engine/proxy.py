@@ -408,6 +408,9 @@ async def _forward(token: str, request: Request, path: str) -> Response:
             out_headers = {**headers, "x-api-key": lease.secret, "authorization": f"Bearer {lease.secret}"}
         client = httpx.AsyncClient(timeout=httpx.Timeout(connect=30, read=600, write=60, pool=30),
                                    transport=HTTP_TRANSPORT)
+        sent_at = time.monotonic()
+        logger.info("Engine proxy: run=%s -> %s model=%s key …%s (%s bytes)", access.run_id, target.split("?")[0],
+                    model, lease.tail, len(send_body))
         try:
             upstream = await client.send(client.build_request("POST", target, content=send_body,
                                                               headers=out_headers), stream=True)
@@ -482,6 +485,9 @@ async def _forward(token: str, request: Request, path: str) -> Response:
                 return Response(data, status_code=upstream.status_code, media_type="application/json")
             return _anthropic_error(upstream.status_code, "api_error", message)
         access.requests += 1
+        logger.info("Engine proxy: run=%s %s %s model=%s key …%s -> HTTP %s in %.1fs", access.run_id, provider,
+                    "OpenAI protocol" if openai_mode else "Anthropic API", model, lease.tail, upstream.status_code,
+                    time.monotonic() - sent_at)
         if openai_mode:
             if "event-stream" in upstream.headers.get("content-type", ""):
                 return StreamingResponse(_relay_openai(upstream, client, lease, access, model, started),
