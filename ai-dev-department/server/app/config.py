@@ -269,6 +269,13 @@ class Settings(BaseSettings):
     RADAR_KEEP_DAYS: int = 45
     RADAR_MAX_ITEMS: int = 400
     RADAR_FILE: Path = DATA_DIR / "radar.json"
+    # --- Web search for the agents (app/websearch): the user's search keys (Settings → «Поиск»)
+    # in the catalogue's order, the next one when a key is out of quota; DuckDuckGo last ---
+    SEARCH_TIMEOUT_SECONDS: float = 20  # one service's answer
+    SEARCH_LIMIT_HOURS: float = 6  # a key out of quota is tried again after this
+    SEARCH_RATE_LIMIT_SECONDS: float = 90  # ... and after a short rate limit (without Retry-After)
+    SEARCH_DUCKDUCKGO: bool = True  # no key needed; may ask a busy server for a captcha
+    SEARCH_EXA_TYPE: str = "auto"  # auto | fast | lite (lite: ~2,500 free searches a month instead of ~1,400)
     # --- API department: agents ---
     AGENT_MAX_TURNS: int = 60  # model calls per agent
     AGENT_MAX_DEPTH: int = 1  # 1 = only the lead starts sub-agents

@@ -232,6 +232,31 @@ class ApiKey(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
 
 
+class SearchKey(Base):
+    """A key of a web search service (Tavily, Exa, Brave …) for the agents' WebSearch tool.
+
+    Stored Fernet-encrypted like ApiKey; only the last 4 characters are ever shown. SearXNG has
+    an address instead of a key. See app/websearch.
+    """
+
+    __tablename__ = "search_keys"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    service: Mapped[str] = mapped_column(String(32), index=True)
+    label: Mapped[str] = mapped_column(String(120), default="")
+    key_encrypted: Mapped[bytes] = mapped_column(LargeBinary)
+    key_tail: Mapped[str] = mapped_column(String(8), default="")
+    base_url: Mapped[str | None] = mapped_column(String(300), nullable=True)  # SearXNG only
+    status: Mapped[str] = mapped_column(String(16), default="available")  # available|limited|invalid|disabled
+    status_reason: Mapped[str | None] = mapped_column(String(200), nullable=True)  # no secrets
+    limited_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    requests: Mapped[int] = mapped_column(Integer, default=0)
+    errors: Mapped[int] = mapped_column(Integer, default=0)
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
 class AgentRole(Base):
     """How one role of the API department works: provider, model, tools, skills."""
 

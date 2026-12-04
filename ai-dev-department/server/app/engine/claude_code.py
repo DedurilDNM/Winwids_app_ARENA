@@ -10,7 +10,7 @@ One turn = one `claude -p --output-format stream-json` process in the chat's fol
 - skills: the user's and the built-in ones, linked into .home/.claude/skills (Claude Code
   finds them the usual way); its own bundled skills stay available;
 - «Отдел» mode: the roles become Claude Code agents (--agents) on their own models;
-- the «aidd» MCP server adds SendFile and Screenshot (app/engine/mcp_server.py);
+- the «aidd» MCP server adds SendFile, Screenshot and WebSearch (app/engine/mcp_server.py);
 - its stream of events becomes the chat's: steps, sub-agents, plan, text, tokens.
 """
 
@@ -60,8 +60,9 @@ APPEND_PROMPT = """You work inside AIDD, a web app: the user writes to you in a 
 - For a web page or prototype: look at it with the Screenshot tool (mcp__aidd__Screenshot) - desktop and phone -
   fix what looks wrong and look again before you call it done.
 - Files the user attached are in uploads/.
-- Web search: if the WebSearch tool is not available, find pages with WebFetch on a search page
-  (https://html.duckduckgo.com/html/?q=<words>) and then WebFetch the results you need.
+- Web search: use mcp__aidd__WebSearch (the user's search services, with failover between them), then
+  read the pages you need with WebFetch. Search before you answer about anything current or uncertain
+  (news, versions, prices, APIs, errors) and cite the URLs you used.
 - Documents: .docx/.xlsx/.pptx/.pdf with Python (python-docx, openpyxl, python-pptx, reportlab, pypdf are
   installed); use the matching skill when there is one."""
 DEPARTMENT_PROMPT = """You lead a department of agents ({names}). For a larger task, plan it (TodoWrite) and give
@@ -346,8 +347,8 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
     if int(s.ENGINE_AUTOCOMPACT_TOKENS or 0) >= 100000:  # the CLI takes 100k at least
         argv += ["--autocompact", str(int(s.ENGINE_AUTOCOMPACT_TOKENS))]
     if lead.provider != "anthropic":
-        # web search is a server tool run by Anthropic's own API: an aggregator cannot run it, so every
-        # call would fail; pages are read with WebFetch (it runs here)
+        # Claude Code's own web search is a server tool run by Anthropic's API: an aggregator cannot run
+        # it, so every call would fail; mcp__aidd__WebSearch searches instead (app/websearch)
         argv += ["--disallowedTools", "WebSearch"]
     if fallbacks:
         argv += ["--fallback-model", ",".join(f["model"] for f in fallbacks[:3])]
