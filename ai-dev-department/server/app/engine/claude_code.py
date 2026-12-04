@@ -377,11 +377,15 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
         *_sandbox(argv, ws, binary, roots), cwd=str(ws), env=env, stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=64 * 1024 * 1024)
     stderr: list[bytes] = []
+    logger.info("Engine: Claude Code started (pid %s) %s:%s, workspace %s", proc.pid, lead.provider, lead.model, ws)
 
     async def read_err():
         async for line in proc.stderr:
             if len(stderr) < 200:
                 stderr.append(line)
+            text = line.decode("utf-8", "replace").strip()
+            if text:  # its own complaints (retries, auth, model) - the journal shows why a turn hangs
+                logger.info("Engine: Claude Code stderr: %s", text[:300])
 
     async def watch():  # the user pressed «stop» or the turn ran too long
         deadline = time.monotonic() + 60 * float(s.ENGINE_MAX_MINUTES)
