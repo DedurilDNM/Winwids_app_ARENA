@@ -49,6 +49,10 @@ PASS_HEADERS = ("anthropic-version", "anthropic-beta", "content-type", "accept",
                 "user-agent")  # Claude Code's own: some aggregators turn away unknown clients
 
 
+# routers that pick a different model per request: thinking blocks in the history are signed by
+# whichever model wrote them and another one rejects them (Arena: «The model request failed»)
+STRIP_THINKING = ("arena",)
+
 # OpenAI-protocol services with no Anthropic API (a «custom» key on one of them goes straight to translation)
 OPENAI_ONLY_HOSTS = ("integrate.api.nvidia.com", "api.groq.com", "api.cerebras.ai", "generativelanguage.googleapis.com")
 
@@ -351,14 +355,14 @@ class _Routes:
 
     def body(self) -> dict:
         out = self._body if self.model == self.requested else for_model(self._body, self.model)
-        if self.sanitize >= 1:
+        if self.sanitize >= 1 or self.provider in STRIP_THINKING:
             out = for_model(out, self.model)
         if self.sanitize >= 2:
             out = without_old_images(out)
         return out
 
     def raw(self) -> bytes:
-        if self.model == self.requested and not self.sanitize:
+        if self.model == self.requested and not self.sanitize and self.provider not in STRIP_THINKING:
             return self._raw
         return json.dumps(self.body(), ensure_ascii=False).encode()
 
@@ -509,10 +513,11 @@ async def _forward(token: str, request: Request, path: str) -> Response:
                 # take the request. Likely causes: a long history with thinking blocks signed by another model
                 # (the router switches models) and screenshots for a model without vision. Same request
                 # without them; the run keeps that from now on.
+                step = 2 if (routes.sanitize >= 1 or provider in STRIP_THINKING) else 1  # thinking is already out
                 logger.info("Engine proxy: run=%s %s:%s rejected the request (%s); retrying without %s",
                             access.run_id, provider, model, request_shape(routes.body()),
-                            "thinking blocks" if routes.sanitize == 0 else "older images")
-                routes.sanitize += 1
+                            "thinking blocks" if step == 1 else "older images")
+                routes.sanitize = step
                 access.sanitize = max(access.sanitize, routes.sanitize)
                 continue
             if upstream.status_code == 413:

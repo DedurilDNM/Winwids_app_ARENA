@@ -742,17 +742,16 @@ def _has(body, kind):
     return kind in json.dumps(body["messages"])
 
 
-def test_arenas_model_request_failed_is_retried_without_thinking_blocks(api, monkeypatch):
+def test_arena_gets_no_thinking_blocks_at_all(api, monkeypatch):
+    """Confirmed on the VM (run 262: thinking=30 -> 400, without them -> 200): Arena's router hands a
+    request to another model than the one that signed the thinking blocks. They are left out up front."""
     sent, access, token = _arena_run(api, monkeypatch, lambda b: _has(b, '"thinking"'))
     try:
         body = {"model": "coding-router-preview", "stream": True, "messages": SCREENSHOT_HISTORY,
                 "thinking": {"type": "enabled", "budget_tokens": 2000}}
         r = api.post(f"/api/llm-proxy/{token}/v1/messages", json=body)
         assert r.status_code == 200 and "ok" in r.text
-        assert len(sent) == 2 and "thinking" not in sent[1] and _has(sent[1], '"image"')  # images stay
-        assert access.sanitize == 1
-        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json=body)  # the rest of the run: right away
-        assert r.status_code == 200 and len(sent) == 3
+        assert len(sent) == 1 and "thinking" not in sent[0] and _has(sent[0], '"image"')  # images stay
     finally:
         proxy.close_access(token)
 
@@ -762,8 +761,8 @@ def test_then_without_older_images(api, monkeypatch):
     try:
         r = api.post(f"/api/llm-proxy/{token}/v1/messages",
                      json={"model": "coding-router-preview", "stream": True, "messages": SCREENSHOT_HISTORY})
-        assert r.status_code == 200 and len(sent) == 3
-        assert "left out of the history" in json.dumps(sent[2]["messages"])
+        assert r.status_code == 200 and len(sent) == 2
+        assert "left out of the history" in json.dumps(sent[1]["messages"])
     finally:
         proxy.close_access(token)
 
@@ -773,6 +772,6 @@ def test_a_failure_that_stays_is_passed_on(api, monkeypatch):
     try:
         r = api.post(f"/api/llm-proxy/{token}/v1/messages",
                      json={"model": "coding-router-preview", "stream": True, "messages": SCREENSHOT_HISTORY})
-        assert r.status_code == 400 and len(sent) == 3
+        assert r.status_code == 400 and len(sent) == 2
     finally:
         proxy.close_access(token)

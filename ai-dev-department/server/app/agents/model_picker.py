@@ -139,6 +139,10 @@ PROBE_TOOL = {"name": "report_ready", "description": "Call this to report that y
 
 async def probe(user_id: int, provider: str, model: str, *, timeout: float = 60) -> tuple[bool, str]:
     """(works, why): the model must answer and call a tool."""
+    if provider == "arena":
+        # Arena's free-router keys serve the Claude Code app only: any other client (this probe)
+        # gets 403 organization_client_restricted. The router calls tools; Claude Code uses it.
+        return True, "ok (Claude Code only)"
     req = Request(model=model, max_tokens=300, tools=[PROBE_TOOL],
                   messages=[{"role": "user", "content": "Call the report_ready tool with ready=true. Do not write text."}])
     try:

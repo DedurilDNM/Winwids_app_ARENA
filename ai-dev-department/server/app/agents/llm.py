@@ -111,6 +111,10 @@ def classify(status: int, message: str = "", headers=None, provider_id: str = ""
         return NO_CREDITS, None
     if status == 401:
         return INVALID, None
+    if status == 403 and provider_id == "arena":
+        # Arena: «Valid key, but the request is not permitted» (organization_client_restricted: a
+        # free-router key outside the Claude Code app; organization_model_restricted). The key is fine.
+        return REQUEST, None
     if status == 403:
         # OpenRouter answers 403 for a moderated prompt: the key is fine
         if provider_id == "openrouter" and ("moderat" in text or "flagged" in text):
