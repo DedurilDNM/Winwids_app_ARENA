@@ -36,6 +36,7 @@ from app.api import calibrate as calibrate_api
 from app.api import chats as chats_api
 from app.engine import proxy as engine_proxy
 from app.api import department as department_api
+from app.api import kaggle as kaggle_api
 from app.api import keys as keys_api
 from app.api import probe as probe_api
 from app.api import projects as projects_api
@@ -340,6 +341,7 @@ app.include_router(attention_api.router)
 app.include_router(probe_api.router)
 app.include_router(calibrate_api.router)
 app.include_router(keys_api.router)
+app.include_router(kaggle_api.router)
 app.include_router(radar_api.router)
 app.include_router(department_api.router)
 app.include_router(chats_api.router)
