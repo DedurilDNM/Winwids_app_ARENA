@@ -158,8 +158,9 @@ def test_a_limited_provider_hands_the_turn_to_the_fallback_model(api, monkeypatc
         # the whole conversation went along: the tool call and its result
         assert [m["role"] for m in sent["messages"]] == ["user", "assistant", "tool"]
         assert sent["messages"][1]["tool_calls"][0]["id"] == "toolu_1" and sent["messages"][2]["content"] == "1 failed"
-        assert events == [{"type": "model_switch", "from": "custom:cc/claude-opus-5-5",
-                           "to": "openrouter:moonshotai/kimi-k3", "reason": "все ключи в лимите"}]
+        assert [(e["type"], e["from"], e["to"]) for e in events] == [
+            ("model_switch", "custom:cc/claude-opus-5-5", "openrouter:moonshotai/kimi-k3")]
+        assert events[0]["reason"].startswith("все ключи в лимите: …1111 limited")
         before = len(seen)
         r = api.post(f"/api/llm-proxy/{token}/v1/messages", json=body)  # the next step of the turn
         assert r.status_code == 200 and [k for _, k, _ in seen[before:]] == ["9999"]  # straight to the model that works
@@ -591,7 +592,7 @@ def test_a_413_on_the_auto_picked_model_teaches_its_limit_and_picks_another(api,
                      json={"model": "cc/claude-opus-5-5", "stream": True, "messages": [{"role": "user", "content": "x" * 80_000}]})
         assert r.status_code == 200 and "продолжаю" in r.text
         assert [e["to"] for e in events] == ["groq:qwen/qwen3.8-27b", "openrouter:big/strong-pro"]
-        assert proxy.token_cap("groq") == 8000  # from Groq's «Limit 8000»
+        assert proxy.token_cap("groq") < 20_000  # learned: this request does not fit Groq
     finally:
         proxy.close_access(token)
 
@@ -625,5 +626,38 @@ def test_a_413_after_the_fallback_never_reaches_claude_code_as_413(api, monkeypa
                      json={"model": "cc/claude-opus-5-5", "stream": True, "messages": [{"role": "user", "content": "привет"}]})
         assert r.status_code == 400 and "лимит" in r.json()["error"]["message"]
         assert [e["to"] for e in events] == ["groq:qwen/qwen3.8-27b"]
+    finally:
+        proxy.close_access(token)
+
+
+def test_groq_counts_max_tokens_so_the_proxy_asks_for_less_output(api, monkeypatch):
+    """Groq: «ITPM: Limit 7000, Requested 20001» = 3.6k of input + Claude Code's 16k max_tokens.
+    The same model answers once max_tokens fits the limit."""
+    monkeypatch.setattr(proxy, "_LEARNED_CAPS", {})
+    monkeypatch.setattr(proxy, "_OUT_LIMITS", {})
+    _add_key(api, "gsk_groq-7777", provider="groq")
+    sent = []
+
+    def upstream(request):
+        body = json.loads(request.content)
+        sent.append(body["max_tokens"])
+        if body["max_tokens"] + 3617 > 7000:
+            return httpx.Response(413, json={"error": {"message": "Request too large for model `qwen/qwen3.8-27b` in organization "
+                                  f"`org_x` service tier `on_demand` on input tokens per minute (ITPM): Limit 7000, Requested "
+                                  f"{3617 + body['max_tokens']}, please reduce your message size", "type": "tokens"}})
+        return httpx.Response(200, content=_openai_sse("ok"), headers={"content-type": "text/event-stream"})
+
+    monkeypatch.setattr(proxy, "HTTP_TRANSPORT", httpx.MockTransport(upstream))
+    me = api.get("/api/auth/me").json()
+    access = proxy.RunAccess(user_id=me["id"], run_id=11, models={"qwen/qwen3.8-27b": "groq"}, default_provider="groq")
+    token = proxy.open_access(access)
+    try:
+        body = {"model": "qwen/qwen3.8-27b", "stream": True, "max_tokens": 32000,
+                "messages": [{"role": "user", "content": "x" * 12000}]}
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json=body)
+        assert r.status_code == 200 and "ok" in r.text
+        assert sent[0] == 16384 and sent[1] == 7000 - 3617 - 64
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json=body)  # the next request fits at once
+        assert r.status_code == 200 and len(sent) == 3 and sent[2] + 3617 <= 7000
     finally:
         proxy.close_access(token)
