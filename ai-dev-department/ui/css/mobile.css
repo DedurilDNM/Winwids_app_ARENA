@@ -58,7 +58,8 @@
 
   /* session */
   .transcript { padding: var(--s4) 12px var(--s6); }
-  .msg-user { max-width: 92%; }
+  .msg-user-wrap { max-width: 92%; }
+  .msg-acts .ib { width: 34px; height: 34px; }
   .msg-text { font-size: 15px; }
   .step-row { height: 32px; }
   .step-row .tool { width: 60px; }
