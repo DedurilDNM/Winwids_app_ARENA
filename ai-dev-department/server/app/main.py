@@ -257,13 +257,20 @@ async def lifespan(app: FastAPI):
         interrupted = []  # browser projects do not continue by themselves
 
     logger.info("AI Dev Department API started (env=%s, service=%s)", settings.ENVIRONMENT, settings.SERVICE_DISPLAY_NAME)
-    try:
-        from app.agents.department import mark_interrupted
+    from app.agents import department
 
-        if (n := await mark_interrupted()):
+    department.shutting_down(False)
+    runs_to_resume: list[int] = []
+    try:
+        if settings.AUTO_RESUME_INTERRUPTED:
+            runs_to_resume = await department.handle_interrupted(int(settings.AUTO_RESUME_MAX_PER_RUN))
+            if runs_to_resume:
+                logger.warning("%d chat turn(s) were interrupted by the restart; they will continue: %s",
+                               len(runs_to_resume), runs_to_resume)
+        elif (n := await department.mark_interrupted()):
             logger.warning("%d API department run(s) were interrupted by the restart", n)
     except Exception:
-        logger.warning("Could not mark interrupted runs", exc_info=True)
+        logger.warning("Could not handle interrupted runs", exc_info=True)
     checker_task = None
     if settings.KEYPOOL_CHECKER_ENABLED:  # limited API keys come back by themselves
         from app.agents.keypool import key_pool
@@ -277,7 +284,14 @@ async def lifespan(app: FastAPI):
     resume_task = None
     if interrupted:
         resume_task = asyncio.create_task(resume_interrupted_later(interrupted, settings.AUTO_RESUME_DELAY_SECONDS))
+    runs_task = None
+    if runs_to_resume:
+        runs_task = asyncio.create_task(department.resume_later(runs_to_resume, settings.AUTO_RESUME_DELAY_SECONDS))
     yield
+    # from here a cancelled chat turn was cut off by the stop, not stopped by the user: it continues after the start
+    department.shutting_down()
+    if runs_task is not None and not runs_task.done():
+        runs_task.cancel()
     if resume_task is not None and not resume_task.done():
         resume_task.cancel()
     if checker_task is not None:

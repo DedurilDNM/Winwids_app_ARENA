@@ -27,17 +27,20 @@ def _sse(text="hi", inp=200, out=40) -> bytes:
     return "".join(f"event: {k}\ndata: {json.dumps(v, ensure_ascii=False)}\n\n" for k, v in events).encode()
 
 
-def _add_key(api, secret, base="https://agg.example/v1"):
+def _add_key(api, secret, base="https://agg.example/v1", provider="custom"):
     from app.agents import llm
 
     def ok(request):
+        if request.url.path.endswith("/key"):  # OpenRouter's key info
+            return httpx.Response(200, json={"data": {"limit_remaining": None}})
         return httpx.Response(200, json={"data": [{"id": "cc/claude-opus-5-5"}]})
 
     transport = httpx.MockTransport(ok)
     orig = llm.CLIENT_FACTORY
     llm.CLIENT_FACTORY = lambda provider, s, b: llm.OpenAICompatible(provider, s, b, transport=transport)
     try:
-        r = api.post("/api/keys", json={"provider": "custom", "key": secret, "base_url": base})
+        r = api.post("/api/keys", json={"provider": provider, "key": secret,
+                                        **({"base_url": base} if provider == "custom" else {})})
     finally:
         llm.CLIENT_FACTORY = orig
     assert r.status_code == 201, r.text
@@ -101,6 +104,116 @@ def test_anthropic_base_addresses():
     assert proxy.anthropic_base("custom", "https://x.example/api/") == "https://x.example/api"
     assert proxy.anthropic_base("anthropic", None) == "https://api.anthropic.com"
     assert proxy.anthropic_base("groq", None) is None
+
+
+# ------------------------------------------------------------------ another model takes over mid-turn
+
+def _openai_sse(text="ok") -> bytes:
+    chunks = [{"choices": [{"delta": {"content": text}}]},
+              {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 50, "completion_tokens": 5}}]
+    return b"".join(b"data: " + json.dumps(c).encode() + b"\n\n" for c in chunks) + b"data: [DONE]\n\n"
+
+
+HISTORY = [  # a turn in the middle: the model thought, called a tool, got its result
+    {"role": "user", "content": "почини тесты"},
+    {"role": "assistant", "content": [{"type": "thinking", "thinking": "смотрю", "signature": "sig-of-model-a"},
+                                      {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "pytest"}}]},
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "1 failed"}]},
+]
+
+
+def _limited_lead(api, monkeypatch, fallbacks):
+    """The lead's only key is always at its limit; OpenRouter answers. Returns (seen, events, token)."""
+    _add_key(api, "sk-lead-1111")
+    _add_key(api, "sk-or-free-9999", provider="openrouter")
+    seen, events = [], []
+
+    def upstream(request):
+        key = (request.headers.get("x-api-key") or request.headers["authorization"].split()[-1])
+        seen.append((str(request.url), key[-4:], json.loads(request.content)))
+        if key.endswith("1111"):
+            return httpx.Response(429, json={"type": "error", "error": {"type": "rate_limit_error", "message": "limit"}})
+        return httpx.Response(200, content=_openai_sse("продолжаю"), headers={"content-type": "text/event-stream"})
+
+    async def emit(agent, event):
+        events.append(event)
+
+    monkeypatch.setattr(proxy, "HTTP_TRANSPORT", httpx.MockTransport(upstream))
+    me = api.get("/api/auth/me").json()
+    access = proxy.RunAccess(user_id=me["id"], run_id=7, models={"cc/claude-opus-5-5": "custom"},
+                             default_provider="custom", emit=emit, fallbacks={"cc/claude-opus-5-5": fallbacks})
+    return seen, events, proxy.open_access(access)
+
+
+def test_a_limited_provider_hands_the_turn_to_the_fallback_model(api, monkeypatch):
+    seen, events, token = _limited_lead(api, monkeypatch, [{"provider": "openrouter", "model": "moonshotai/kimi-k3"}])
+    try:
+        body = {"model": "cc/claude-opus-5-5", "stream": True, "messages": HISTORY,
+                "thinking": {"type": "enabled", "budget_tokens": 4000}}
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json=body)
+        assert r.status_code == 200 and "продолжаю" in r.text and "message_stop" in r.text  # the turn goes on
+        url, key, sent = seen[-1]
+        assert url == "https://openrouter.ai/api/v1/chat/completions" and key == "9999"
+        assert sent["model"] == "moonshotai/kimi-k3"
+        # the whole conversation went along: the tool call and its result
+        assert [m["role"] for m in sent["messages"]] == ["user", "assistant", "tool"]
+        assert sent["messages"][1]["tool_calls"][0]["id"] == "toolu_1" and sent["messages"][2]["content"] == "1 failed"
+        assert events == [{"type": "model_switch", "from": "custom:cc/claude-opus-5-5",
+                           "to": "openrouter:moonshotai/kimi-k3", "reason": "все ключи в лимите"}]
+        before = len(seen)
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json=body)  # the next step of the turn
+        assert r.status_code == 200 and [k for _, k, _ in seen[before:]] == ["9999"]  # straight to the model that works
+        assert len(events) == 1
+    finally:
+        proxy.close_access(token)
+
+
+def test_without_fallbacks_the_strongest_model_with_a_free_key_takes_over(api, monkeypatch):
+    seen, events, token = _limited_lead(api, monkeypatch, [])
+
+    async def candidates(user_id):
+        return [{"provider": "custom", "model": "cc/claude-opus-5-5", "score": 90},
+                {"provider": "openrouter", "model": "big/strong-pro", "score": 80},
+                {"provider": "openrouter", "model": "small/mini", "score": 40}]
+
+    monkeypatch.setattr(proxy, "_candidates", candidates)
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages",
+                     json={"model": "cc/claude-opus-5-5", "stream": True, "messages": HISTORY})
+        assert r.status_code == 200 and "продолжаю" in r.text
+        assert seen[-1][2]["model"] == "big/strong-pro"
+        assert events[0]["to"] == "openrouter:big/strong-pro"
+    finally:
+        proxy.close_access(token)
+
+
+def test_no_model_left_keeps_the_old_answer(api, monkeypatch):
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "KEYPOOL_MAX_WAIT_SECONDS", 0)
+    seen, events, token = _limited_lead(api, monkeypatch, [])
+
+    async def candidates(user_id):
+        return []
+
+    monkeypatch.setattr(proxy, "_candidates", candidates)
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json={"model": "cc/claude-opus-5-5", "messages": []})
+        assert r.status_code == 429 and r.json()["error"]["type"] == "rate_limit_error" and events == []
+    finally:
+        proxy.close_access(token)
+
+
+def test_a_request_for_another_model_drops_only_the_thinking():
+    body = {"model": "a", "messages": HISTORY + [{"role": "assistant", "content": [
+        {"type": "redacted_thinking", "data": "x"}]}], "thinking": {"type": "enabled"}, "max_tokens": 9}
+    out = proxy.for_model(body, "b")
+    assert out["model"] == "b" and "thinking" not in out and out["max_tokens"] == 9
+    assert [b["type"] for b in out["messages"][1]["content"]] == ["tool_use"]
+    assert len(out["messages"]) == 3  # a message of thinking only is gone
+    assert body["messages"][1]["content"][0]["type"] == "thinking"  # the original is untouched
+    plain = {"model": "a", "messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "enabled"}}
+    assert proxy.for_model(plain, "b")["thinking"] == {"type": "enabled"}
 
 
 # ------------------------------------------------------------------ stream-json -> chat events

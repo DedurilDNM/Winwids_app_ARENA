@@ -5,7 +5,9 @@ server, with a per-run token in the path: /api/llm-proxy/<token>. For every requ
 proxy finds the provider of the requested model, takes the freest key of the common pool
 («котёл»), and streams the provider's answer back unchanged. A key that hits a limit,
 runs out of credits or is rejected leaves the pool and the request goes on with another
-key - before a byte of the answer has been sent, so Claude Code never notices.
+key - before a byte of the answer has been sent, so Claude Code never notices. When every
+key of the provider is limited, the request goes to the role's fallback model, else to the
+strongest model of a provider with a free key: same conversation, the turn goes on.
 
 The token is random, lives only while its run does, and is the only way in: no user
 session, no key is ever given to Claude Code.
@@ -31,6 +33,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from app.agents import llm
 from app.agents.keypool import key_pool
 from app.agents.llm import KEY_PROBLEMS, OK, RATE_LIMITED, TRANSIENT
+from app.config import get_settings
 from app.engine import translate
 
 logger = logging.getLogger(__name__)
@@ -75,6 +78,10 @@ class RunAccess:
     should_continue: Callable[[], Awaitable[bool]] | None = None
     tokens: list[int] = field(default_factory=lambda: [0, 0])
     requests: int = 0
+    # model name -> [{"provider", "model"}]: where its requests go when every key of its provider is limited
+    fallbacks: dict[str, list[dict]] = field(default_factory=dict)
+    # model name -> the routes left after a switch: the rest of the run stays on the model that works
+    reroute: dict[str, list[dict]] = field(default_factory=dict)
     created: float = field(default_factory=time.monotonic)
 
 
@@ -131,6 +138,122 @@ def _usage_from_sse(chunk: bytes, tokens: list[int], tail: bytearray) -> None:
                     tokens[2] = int(usage.get("cache_read_input_tokens") or 0)
 
 
+# ------------------------------------------------------------------ switching models mid-turn
+
+_RANKED: dict[int, tuple[float, list[dict]]] = {}  # user -> (when, the picker's candidates, best first)
+
+
+async def _candidates(user_id: int) -> list[dict]:
+    """Every model of the user's providers, strongest first (model lists only, no tokens; 10 min cache)."""
+    cached = _RANKED.get(user_id)
+    if cached and time.monotonic() - cached[0] < 600:
+        return cached[1]
+    from app.agents import model_picker
+
+    async with key_pool.sessions() as db:
+        found = await model_picker.collect(db, user_id)
+    _RANKED[user_id] = (time.monotonic(), found)
+    return found
+
+
+async def strongest_available(user_id: int, skip: set[tuple[str, str]]) -> dict | None:
+    """The strongest model of a provider that has a free key right now, or None."""
+    try:
+        found = await _candidates(user_id)
+    except Exception:
+        logger.warning("Engine proxy: could not list the models for a fallback", exc_info=True)
+        return None
+    free: dict[str, bool] = {}
+    for c in found:
+        if (c["provider"], c["model"]) in skip:
+            continue
+        if c["provider"] not in free:
+            free[c["provider"]] = await key_pool.has_available(user_id, c["provider"], c["model"])
+        if free[c["provider"]]:
+            return {"provider": c["provider"], "model": c["model"]}
+    return None
+
+
+def for_model(body: dict, model: str) -> dict:
+    """The same request for another model. The whole conversation goes along (nothing is lost); only
+    thinking blocks are dropped: their signatures belong to the model that wrote them, and another
+    model (or provider) rejects them. Without them, extended thinking is switched off for the request."""
+    out = dict(body, model=model)
+    messages, stripped = [], False
+    for m in body.get("messages") or []:
+        content = m.get("content")
+        if m.get("role") == "assistant" and isinstance(content, list):
+            kept = [b for b in content if not (isinstance(b, dict) and b.get("type") in ("thinking", "redacted_thinking"))]
+            if len(kept) != len(content):
+                stripped = True
+                if not kept:
+                    continue
+                m = dict(m, content=kept)
+        messages.append(m)
+    out["messages"] = messages
+    if stripped:
+        out.pop("thinking", None)
+    return out
+
+
+class _Routes:
+    """Where one request may go: the model asked for (or where an earlier request of the run moved
+    it), the role's fallbacks, then - once - the strongest model of another provider with a free key."""
+
+    def __init__(self, access: RunAccess, requested: str, body: dict, raw: bytes):
+        self.access, self.requested, self._body, self._raw = access, requested, body, raw
+        first = {"provider": access.models.get(requested) or access.default_provider, "model": requested}
+        self.options = list(access.reroute.get(requested) or [first] + [
+            f for f in access.fallbacks.get(requested, []) if f.get("model") and f.get("provider")
+            and (f["provider"], f["model"]) != (first["provider"], first["model"])])
+        self.index = 0
+        self.auto_tried = not bool(getattr(get_settings(), "ENGINE_AUTO_FALLBACK", True))
+
+    @property
+    def provider(self) -> str:
+        return self.options[self.index]["provider"]
+
+    @property
+    def model(self) -> str:
+        return self.options[self.index]["model"]
+
+    def more(self) -> bool:
+        return self.index < len(self.options) - 1 or not self.auto_tried
+
+    def body(self) -> dict:
+        return self._body if self.model == self.requested else for_model(self._body, self.model)
+
+    def raw(self) -> bytes:
+        if self.model == self.requested:
+            return self._raw
+        return json.dumps(self.body(), ensure_ascii=False).encode()
+
+    async def advance(self, reason: str) -> bool:
+        """Move on to the next model; False if there is none."""
+        if self.index >= len(self.options) - 1:
+            if self.auto_tried:
+                return False
+            self.auto_tried = True
+            best = await strongest_available(self.access.user_id,
+                                             {(o["provider"], o["model"]) for o in self.options})
+            if best is None:
+                return False
+            self.options.append(best)
+        old = self.options[self.index]
+        self.index += 1
+        new = self.options[self.index]
+        self.access.reroute[self.requested] = self.options[self.index:]
+        logger.info("Engine proxy: run=%s %s:%s -> %s:%s (%s)", self.access.run_id, old["provider"], old["model"],
+                    new["provider"], new["model"], reason)
+        if self.access.emit is not None:
+            try:
+                await self.access.emit("lead", {"type": "model_switch", "from": f"{old['provider']}:{old['model']}",
+                                                "to": f"{new['provider']}:{new['model']}", "reason": reason})
+            except Exception:
+                logger.debug("model switch event failed", exc_info=True)
+        return True
+
+
 @router.get("/{token}/v1/models")
 async def models(token: str) -> dict:
     access = _access(token)
@@ -154,21 +277,31 @@ async def _forward(token: str, request: Request, path: str) -> Response:
         body = json.loads(raw or b"{}")
     except ValueError:
         return _anthropic_error(400, "invalid_request_error", "the body is not JSON")
-    model = str(body.get("model") or "")
-    provider = access.models.get(model) or access.default_provider
+    routes = _Routes(access, str(body.get("model") or ""), body, raw)
     headers = {k: v for k, v in request.headers.items() if k.lower() in PASS_HEADERS}
     query = request.url.query
     url_tail = path + (f"?{query}" if query else "")
     transient = 0
     started = time.monotonic()
+    switch_after = float(getattr(get_settings(), "AGENT_FALLBACK_AFTER_SECONDS", 60))
     while True:
+        # every key of this provider is limited: another model takes over at once (the turn goes on,
+        # the whole conversation is in the request); only busy keys are worth a short wait
+        if routes.more() and not await key_pool.has_available(access.user_id, routes.provider, routes.model):
+            if await routes.advance("все ключи в лимите"):
+                continue
+        provider, model = routes.provider, routes.model
         try:
-            lease = await key_pool.lease(access.user_id, provider, model, should_continue=access.should_continue)
+            lease = await key_pool.lease(access.user_id, provider, model, should_continue=access.should_continue,
+                                         max_wait=switch_after if routes.more() else None)
         except llm.LLMError as exc:
+            if routes.more() and await routes.advance(llm.short_reason(exc.outcome, exc.status)):
+                continue
             kind = "rate_limit_error" if exc.outcome == RATE_LIMITED else "authentication_error"
             return _anthropic_error(429 if exc.outcome == RATE_LIMITED else 401, kind, str(exc))
         except asyncio.CancelledError:
             return _anthropic_error(499, "api_error", "the run was stopped")
+        body = routes.body()
         base = anthropic_base(lease.provider.id, lease.base_url)
         openai_mode = base is None or lease.key_id in _OPENAI_ONLY
         if openai_mode:  # an OpenAI-protocol aggregator: translate the request and, below, the answer
@@ -184,7 +317,7 @@ async def _forward(token: str, request: Request, path: str) -> Response:
             if lease.provider.id == "openrouter":
                 out_headers["x-title"] = "AIDD"
         else:
-            target, send_body = base + url_tail, raw
+            target, send_body = base + url_tail, routes.raw()
             out_headers = {**headers, "x-api-key": lease.secret, "authorization": f"Bearer {lease.secret}"}
         client = httpx.AsyncClient(timeout=httpx.Timeout(connect=30, read=600, write=60, pool=30),
                                    transport=HTTP_TRANSPORT)
@@ -223,6 +356,9 @@ async def _forward(token: str, request: Request, path: str) -> Response:
                 transient += 1
                 await asyncio.sleep(min(10.0, retry or 2.0 * transient))
                 continue
+            if (upstream.status_code == 404 and "model" in message.lower() and routes.more()
+                    and await routes.advance("модель не найдена")):
+                continue  # e.g. a fallback model the aggregator no longer has
             kind = upstream.headers.get("content-type", "")
             if "json" in kind and not openai_mode:
                 return Response(data, status_code=upstream.status_code, media_type="application/json")

@@ -118,6 +118,9 @@ class Settings(BaseSettings):
     # after a restart (finished tasks are kept). false = mark them failed.
     AUTO_RESUME_INTERRUPTED: bool = True
     AUTO_RESUME_DELAY_SECONDS: float = 20
+    # Chat turns (API department runs) cut off by a restart continue too, at most this many
+    # times per turn: one that keeps bringing the server down is then failed instead of looping.
+    AUTO_RESUME_MAX_PER_RUN: int = 3
     # Before a project starts / continues: check every account (browser, login,
     # chat setup, input) and calibrate the ones without a fresh calibration.
     PREFLIGHT_ENABLED: bool = True
@@ -273,6 +276,9 @@ class Settings(BaseSettings):
     AGENT_BASH_TIMEOUT_SECONDS: float = 120
     # every key of a role's provider limited this long -> the role's next fallback model takes over
     AGENT_FALLBACK_AFTER_SECONDS: float = 60
+    # Claude Code engine: when every key of the model's provider is limited and the role has no
+    # fallback left, the strongest model of another provider with a free key takes over the turn
+    ENGINE_AUTO_FALLBACK: bool = True
     AGENT_BASH_SANDBOX: str = "auto"  # auto (bwrap when installed) | bwrap (required) | off
     AGENT_SCREENSHOT_CHROMIUM: str = ""  # a Chromium binary for agent screenshots; empty = Playwright's, else Camoufox
     # Claude Code as the engine of the chats (app/engine): auto = when installed and the lead's

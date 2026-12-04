@@ -41,6 +41,11 @@ ROLE_TOOLS = {
 TOOLS_BEFORE_SEEN = {"Read", "Write", "Edit", "Glob", "Grep", "Bash", "WebFetch", "TodoWrite", "Skill", "SendFile", "Task"}
 _RUN_TASKS: dict[int, asyncio.Task] = {}
 _STOP: set[int] = set()
+_SHUTTING_DOWN = False  # the server is stopping: a cancelled run is interrupted, not stopped by the user
+RESUME_NOTE = ("The server restarted while you were working on this message, so your work was cut off. "
+               "The workspace already has what you did before the restart: check its current state first "
+               "(files, git status/diff) and continue from where you stopped. Do not start over and do not "
+               "redo finished steps.\n\nThe message you were working on:\n\n")
 
 
 def _s(name: str, default):
@@ -262,8 +267,9 @@ def _lead_spec(specs: dict[str, AgentSpec], lead: str, mode: str, model: str | N
     return spec.role, spec
 
 
-async def execute(run_id: int) -> None:
-    """Run a stored job to the end (status, result, tokens and snapshots saved)."""
+async def execute(run_id: int, resume: bool = False) -> None:
+    """Run a stored job to the end (status, result, tokens and snapshots saved).
+    resume: the run was cut off by a server restart and continues in the same workspace."""
     from app.agents import snapshots
     from app.db import SessionLocal
 
@@ -278,6 +284,8 @@ async def execute(run_id: int) -> None:
         user_id, prompt, lead = run.user_id, run.prompt, run.lead_role
         mode, model, chat_id, effort = run.mode or "department", run.model, run.chat_id, run.effort
         ws = Path(run.workspace)
+        had_base = run.base_commit is not None
+    ask = RESUME_NOTE + prompt if resume else prompt  # what the lead gets; the turn keeps the user's text
     ws.mkdir(parents=True, exist_ok=True)
     st = RunState(run_id, user_id, ws, specs, asyncio.Semaphore(int(_s("AGENT_MAX_PARALLEL", 4))))
     if chat_id:
@@ -287,13 +295,16 @@ async def execute(run_id: int) -> None:
             await _finish(run_id, status="failed", error=f"Repository: {str(exc)[:400]}")
             _RUN_TASKS.pop(run_id, None)
             return
-    base = None
+    if not (resume and had_base):  # a continued turn keeps its first «before»: its changes stay one diff
+        try:
+            base = await asyncio.to_thread(snapshots.snapshot, ws, f"before turn {run_id}")
+            await _save_run(run_id, base_commit=base)
+        except Exception:
+            logger.warning("Run %s: no snapshot of the workspace", run_id, exc_info=True)
+    interrupted = False
     try:
-        base = await asyncio.to_thread(snapshots.snapshot, ws, f"before turn {run_id}")
-        await _save_run(run_id, base_commit=base)
-    except Exception:
-        logger.warning("Run %s: no snapshot of the workspace", run_id, exc_info=True)
-    try:
+        if resume:
+            await st.event("lead", {"type": "resumed"})
         if lead not in specs and not (model and ":" in model):
             # nothing set up yet: choose the models automatically, the strongest leads
             await st.event("lead", {"type": "auto_models", "status": "started"})
@@ -312,31 +323,43 @@ async def execute(run_id: int) -> None:
 
         if await claude_code.should_use(await _user_engine(user_id), spec):
             chat = await _get_chat(chat_id) if chat_id else None
-            text = await claude_code.run_turn(st, role, spec, prompt, mode=mode, chat=chat, history=history)
+            text = await claude_code.run_turn(st, role, spec, ask, mode=mode, chat=chat, history=history)
         else:
-            text = await _run_node(st, role, prompt, "lead", None, 0 if mode == "department" else 99, spec=spec,
+            text = await _run_node(st, role, ask, "lead", None, 0 if mode == "department" else 99, spec=spec,
                                    history=history)
         await _finish(run_id, status="done", result=text, **st.counters)
     except asyncio.CancelledError:
-        await _finish(run_id, status="stopped", **st.counters)
+        if _SHUTTING_DOWN and run_id not in _STOP:
+            # the server is stopping (restart, update): the run stays «running» and continues after the start
+            interrupted = True
+            await _save_run(run_id, **st.counters)
+        else:
+            await _finish(run_id, status="stopped", **st.counters)
     except Exception as exc:
         logger.warning("Run %s failed: %s", run_id, type(exc).__name__, exc_info=True)
         await _finish(run_id, status="failed", error=f"{type(exc).__name__}: {str(exc)[:500]}", **st.counters)
     finally:
-        if chat_id:
-            try:
-                await _commit_repo(chat_id, ws, prompt, st)
-            except Exception:
-                logger.warning("Run %s: the turn could not be committed", run_id, exc_info=True)
-        try:
-            end = await asyncio.to_thread(snapshots.snapshot, ws, f"after turn {run_id}")
-            await _save_run(run_id, end_commit=end)
-        except Exception:
-            logger.debug("Run %s: no end snapshot", run_id, exc_info=True)
-        if chat_id:
-            await _touch_chat(chat_id)
+        if not interrupted:  # an interrupted turn is not over: no commit and no «after» snapshot yet
+            await _close_turn(run_id, chat_id, ws, prompt, st)
         _STOP.discard(run_id)
         _RUN_TASKS.pop(run_id, None)
+
+
+async def _close_turn(run_id: int, chat_id: int | None, ws: Path, prompt: str, st: RunState) -> None:
+    from app.agents import snapshots
+
+    if chat_id:
+        try:
+            await _commit_repo(chat_id, ws, prompt, st)
+        except Exception:
+            logger.warning("Run %s: the turn could not be committed", run_id, exc_info=True)
+    try:
+        end = await asyncio.to_thread(snapshots.snapshot, ws, f"after turn {run_id}")
+        await _save_run(run_id, end_commit=end)
+    except Exception:
+        logger.debug("Run %s: no end snapshot", run_id, exc_info=True)
+    if chat_id:
+        await _touch_chat(chat_id)
 
 
 async def _user_engine(user_id: int) -> str | None:
@@ -445,10 +468,16 @@ def chat_workspace(chat_id: int) -> Path:
     return DATA_DIR / "workspaces" / f"chat-{int(chat_id)}"
 
 
-def start(run_id: int) -> None:
+def start(run_id: int, resume: bool = False) -> None:
     _STOP.discard(run_id)  # ids of deleted runs come back (SQLite): never start «stopped»
-    task = asyncio.create_task(execute(run_id))
+    task = asyncio.create_task(execute(run_id, resume))
     _RUN_TASKS[run_id] = task
+
+
+def shutting_down(value: bool = True) -> None:
+    """True when the server stops: runs cancelled from then on continue after the next start."""
+    global _SHUTTING_DOWN
+    _SHUTTING_DOWN = value
 
 
 def stop(run_id: int) -> bool:
@@ -466,7 +495,7 @@ def is_running(run_id: int) -> bool:
 
 
 async def mark_interrupted() -> int:
-    """At startup: runs that were going when the server stopped cannot continue."""
+    """At startup, with auto resume off: runs that were going when the server stopped are failed."""
     from app.db import SessionLocal
 
     async with SessionLocal() as db:
@@ -475,6 +504,43 @@ async def mark_interrupted() -> int:
             run.status, run.error, run.finished_at = "failed", "The server restarted during the run", utcnow()
         await db.commit()
     return len(runs)
+
+
+async def handle_interrupted(max_resumes: int) -> list[int]:
+    """At startup: runs that were going when the server stopped. Each continues (returns their ids)
+    unless it was already continued max_resumes times: a run that keeps bringing the server down
+    (memory, a hang) is failed instead of looping forever."""
+    from app.db import SessionLocal
+
+    async with SessionLocal() as db:
+        runs = list((await db.execute(select(AgentRun).where(AgentRun.status.in_(("queued", "running")))
+                                      .order_by(AgentRun.id))).scalars())
+        ids = []
+        for run in runs:
+            resumes = len(list((await db.execute(select(AgentRunEvent.id).where(
+                AgentRunEvent.run_id == run.id, AgentRunEvent.type == "resumed"))).scalars()))
+            if resumes >= max_resumes:
+                run.status, run.finished_at = "failed", utcnow()
+                run.error = (f"The server restarted during the run {resumes + 1} times in a row; "
+                             "it was not continued again. Send the message again to retry.")
+            else:
+                run.status = "running"  # a queued one too: the chat shows it busy until it continues
+                ids.append(run.id)
+        await db.commit()
+    return ids
+
+
+async def resume_later(run_ids: list[int], delay: float) -> None:
+    """After startup: continue the interrupted runs where they stopped."""
+    await asyncio.sleep(delay)
+    for run_id in run_ids:
+        if is_running(run_id):
+            continue
+        try:
+            start(run_id, resume=True)
+            logger.info("Run %s: continued after the restart", run_id)
+        except Exception:
+            logger.exception("Run %s: could not continue after the restart", run_id)
 
 
 def agents_tree(events: list[AgentRunEvent]) -> list[dict]:

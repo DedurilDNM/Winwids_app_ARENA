@@ -154,6 +154,19 @@ class KeyPool:
             return Lease(key.id, user_id, get_provider(key.provider), decrypt_str(key.key_encrypted), key.base_url,
                          model, key.key_tail, key.label)
 
+    async def has_available(self, user_id: int, provider_id: str, model: str = "") -> bool:
+        """Is any key of the provider «available» (maybe busy)? False: every key is limited, rejected
+        or there is none - waiting for one makes no sense when another model can take over."""
+        async with self.sessions() as db:
+            keys = list((await db.execute(select(ApiKey).where(
+                ApiKey.user_id == user_id, ApiKey.provider == provider_id))).scalars())
+        if provider_id == "custom" and model and len({(k.base_url or "").rstrip("/") for k in keys}) > 1:
+            serving = {base for (uid, base), (_, names) in self._custom_models.items()
+                       if uid == user_id and model in names}
+            if serving:
+                keys = [k for k in keys if (k.base_url or "").rstrip("/") in serving]
+        return any(k.status == "available" for k in keys)
+
     async def lease(self, user_id: int, provider_id: str, model: str, *, max_wait: float | None = None,
                     should_continue=None, on_wait=None) -> Lease:
         get_provider(provider_id)  # unknown provider -> ValueError
