@@ -6,8 +6,9 @@
 # - aidd.service: starts on boot, restarts on crash, exactly ONE uvicorn worker
 #   (browsers and VNC sessions live in that process); runs as the owner of server/.
 # - /etc/logrotate.d/aidd: data/uvicorn.log is rotated daily or at 20 MB, 7 kept.
-# Projects that were running when the service restarts continue by themselves
-# (AUTO_RESUME_INTERRUPTED, on by default).
+# Projects and chat turns that were running when the service restarts continue by
+# themselves (AUTO_RESUME_INTERRUPTED, on by default). The watchdog that restarts a
+# stuck app or tunnel (502 / Cloudflare 1033): deploy/fix-1033.sh.
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "Run with sudo"; exit 1; }
 

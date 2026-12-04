@@ -118,6 +118,9 @@ class Settings(BaseSettings):
     # after a restart (finished tasks are kept). false = mark them failed.
     AUTO_RESUME_INTERRUPTED: bool = True
     AUTO_RESUME_DELAY_SECONDS: float = 20
+    # Chat turns (API department runs) cut off by a restart continue too, at most this many
+    # times per turn: one that keeps bringing the server down is then failed instead of looping.
+    AUTO_RESUME_MAX_PER_RUN: int = 3
     # Before a project starts / continues: check every account (browser, login,
     # chat setup, input) and calibrate the ones without a fresh calibration.
     PREFLIGHT_ENABLED: bool = True

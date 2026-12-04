@@ -215,6 +215,7 @@ const EN = {
   "Коммит {sha} в рабочую ветку · файлов: {n}": "Commit {sha} on the work branch · files: {n}",
   "Ключ ••••{a} упёрся в лимит — запросы перешли на ••••{b}": "Key ••••{a} hit its limit — requests moved to ••••{b}",
   "Модель {a} недоступна ({why}) — работаю на {b}": "Model {a} is unavailable ({why}) — working on {b}",
+  "Сервер перезапускался — продолжаю с места остановки": "The server restarted — continuing where it stopped",
   "Все ключи {p} заняты или в лимите — жду свободный": "Every {p} key is busy or limited — waiting for a free one",
   "Роли ещё не настроены — подбираю самые сильные доступные модели…": "The roles are not set up yet — picking the strongest available models…",
   "Модели": "Models",
