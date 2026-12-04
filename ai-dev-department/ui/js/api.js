@@ -77,8 +77,8 @@ const RETRY_READ = new Set([502, 503, 504, 520, 521, 522, 523, 524]);
 let linkDown = false;
 const setLink = (down) => { if (down !== linkDown) { linkDown = down; window.dispatchEvent(new CustomEvent("aidd:link", { detail: { down } })); } };
 
-async function send(method, path, body, token) {
-  const headers = {};
+async function send(method, path, body, token, extra = null) {
+  const headers = { ...(extra || {}) };
   const form = typeof FormData !== "undefined" && body instanceof FormData;
   if (body !== undefined && !form) headers["Content-Type"] = "application/json";
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -140,16 +140,17 @@ export function refreshSession() {
   return refreshInFlight;
 }
 
-export async function request(method, path, body, { authRequired = true, raw = false } = {}) {
-  let res = await send(method, path, body, authRequired ? accessToken : null);
+export async function request(method, path, body, { authRequired = true, raw = false, headers = null } = {}) {
+  let res = await send(method, path, body, authRequired ? accessToken : null, headers);
   if (authRequired && res.status === 401) {
     if (await refreshSession()) {
-      res = await send(method, path, body, accessToken);
+      res = await send(method, path, body, accessToken, headers);
     } else {
       auth.logout();
       throw new ApiError(401, t("Сессия истекла, войдите снова"));
     }
   }
+  if (res.status === 304) return null; // «not modified» (a request with If-None-Match)
   if (!res.ok) throw await readError(res);
   if (raw) return res;
   if (res.status === 204) return null;
@@ -224,4 +225,13 @@ export const api = {
   importSkill: (url) => request("POST", "/api/skills/import", { url }),
   deleteSkill: (name) => request("DELETE", `/api/skills/${q(name)}`),
   downloads: () => request("GET", "/api/downloads", undefined, { authRequired: false }),
+
+  /** The radar (news + API catalogue). With the last ETag: null when nothing changed (HTTP 304). */
+  async radar(etag) {
+    const res = await request("GET", "/api/radar", undefined, { raw: true, headers: etag ? { "If-None-Match": etag } : null });
+    if (!res) return null;
+    return { etag: res.headers.get("etag"), data: await res.json() };
+  },
+  radarBadge: (since) => request("GET", `/api/radar/badge?since=${q(since || "")}`),
+  radarRefresh: () => request("POST", "/api/radar/refresh"),
 };

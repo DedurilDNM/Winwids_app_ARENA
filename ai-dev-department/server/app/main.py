@@ -39,6 +39,7 @@ from app.api import department as department_api
 from app.api import keys as keys_api
 from app.api import probe as probe_api
 from app.api import projects as projects_api
+from app.api import radar as radar_api
 from app.api import vnc as vnc_api
 from app.api import ws as ws_api
 from app.config import get_settings
@@ -275,6 +276,11 @@ async def lifespan(app: FastAPI):
         from app.agents.keypool import key_pool
 
         checker_task = asyncio.create_task(key_pool.run_checker())
+    radar_task = None
+    if settings.RADAR_ENABLED:  # AI news and the API catalogue: about once an hour, mostly 304s
+        from app.radar.service import get_radar
+
+        radar_task = asyncio.create_task(get_radar().run_forever(settings.RADAR_FIRST_DELAY_SECONDS))
     resume_task = None
     if interrupted:
         resume_task = asyncio.create_task(resume_interrupted_later(interrupted, settings.AUTO_RESUME_DELAY_SECONDS))
@@ -290,6 +296,8 @@ async def lifespan(app: FastAPI):
         resume_task.cancel()
     if checker_task is not None:
         checker_task.cancel()
+    if radar_task is not None:
+        radar_task.cancel()
 
     # Shutdown: stop browsers, Xvfb displays and websockify.
     try:
@@ -332,6 +340,7 @@ app.include_router(attention_api.router)
 app.include_router(probe_api.router)
 app.include_router(calibrate_api.router)
 app.include_router(keys_api.router)
+app.include_router(radar_api.router)
 app.include_router(department_api.router)
 app.include_router(chats_api.router)
 app.include_router(engine_proxy.router)

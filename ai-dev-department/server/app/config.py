@@ -259,6 +259,16 @@ class Settings(BaseSettings):
     KEYPOOL_MAX_PARALLEL_PER_KEY: int = 4  # 0 = unlimited
     KEYPOOL_MAX_WAIT_SECONDS: float = 1800  # every key limited: wait this long for one to come back
     KEYPOOL_CHECKER_ENABLED: bool = True
+    # --- Radar: AI news and the catalogue of API services (app/radar) ---
+    # One background task reads the sources (RSS, OpenRouter's model list, the limit pages of
+    # providers) with conditional GETs; nothing new costs a 304. RADAR_FILE keeps the state.
+    RADAR_ENABLED: bool = True
+    RADAR_REFRESH_MINUTES: int = 60
+    RADAR_FIRST_DELAY_SECONDS: float = 45  # after startup, so a restart never slows the app down
+    RADAR_MANUAL_MIN_SECONDS: float = 120  # «refresh now» at most this often
+    RADAR_KEEP_DAYS: int = 45
+    RADAR_MAX_ITEMS: int = 400
+    RADAR_FILE: Path = DATA_DIR / "radar.json"
     # --- API department: agents ---
     AGENT_MAX_TURNS: int = 60  # model calls per agent
     AGENT_MAX_DEPTH: int = 1  # 1 = only the lead starts sub-agents
