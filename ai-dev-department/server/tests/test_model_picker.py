@@ -312,3 +312,13 @@ def test_a_402_from_arena_leaves_the_key_usable():
 
     assert llm.classify(402, "paid_credits_required", None, "arena")[0] == llm.REQUEST
     assert llm.classify(402, "", None, "openrouter")[0] == llm.NO_CREDITS
+
+
+def test_arena_403_is_not_a_dead_key_and_the_router_is_not_probed_from_python():
+    import asyncio
+
+    from app.agents import llm, model_picker
+
+    assert llm.classify(403, "organization_client_restricted", None, "arena")[0] == llm.REQUEST
+    assert llm.classify(403, "", None, "openai")[0] == llm.INVALID
+    assert asyncio.run(model_picker.probe(1, "arena", "coding-router-preview"))[0] is True
