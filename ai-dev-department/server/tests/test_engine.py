@@ -661,3 +661,13 @@ def test_groq_counts_max_tokens_so_the_proxy_asks_for_less_output(api, monkeypat
         assert r.status_code == 200 and len(sent) == 3 and sent[2] + 3617 <= 7000
     finally:
         proxy.close_access(token)
+
+
+def test_arenas_router_model_is_offered_even_when_its_model_list_omits_it(api, monkeypatch):
+    from app.agents import llm
+
+    _add_key(api, "arena-key-1234", provider="arena")
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, json={"data": [{"id": "some/direct-model"}]}))
+    monkeypatch.setattr(llm, "CLIENT_FACTORY", lambda provider, s, b: llm.OpenAICompatible(provider, s, b, transport=transport))
+    arena = [p for p in api.get("/api/keys/models/all").json()["providers"] if p["provider"] == "arena"]
+    assert arena and arena[0]["models"][0] == "coding-router-preview"

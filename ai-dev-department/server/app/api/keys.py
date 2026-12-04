@@ -206,7 +206,11 @@ async def all_models(user: Annotated[User, Depends(get_current_user)],
             if data.get("groups"):
                 return [{"provider": pid, "name": f"{PROVIDERS[pid].name} · {g['host']}", "models": g["models"],
                          **({} if g["models"] else {"error": "список моделей недоступен"})} for g in data["groups"]]
-            return {"provider": pid, "name": PROVIDERS[pid].name, "models": data.get("models", [])}
+            listed = list(data.get("models", []))
+            default = PROVIDERS[pid].default_model
+            if default and default not in listed:  # a router model the service does not list (Arena)
+                listed.insert(0, default)
+            return {"provider": pid, "name": PROVIDERS[pid].name, "models": listed}
         except HTTPException as exc:
             return {"provider": pid, "name": PROVIDERS[pid].name, "models": [], "error": str(exc.detail)}
 
