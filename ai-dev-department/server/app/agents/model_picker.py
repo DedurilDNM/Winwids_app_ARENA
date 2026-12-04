@@ -29,6 +29,7 @@ from app.agents import llm
 from app.agents.keypool import key_pool
 from app.agents.llm import LLMError, Request
 from app.agents.providers import get_provider
+from app.config import get_settings
 from app.models import AgentRole, ApiKey
 
 logger = logging.getLogger(__name__)
@@ -116,6 +117,10 @@ async def collect(db, user_id: int) -> list[dict]:
                 await client.close()
             except Exception:
                 pass
+        if provider_id == "arena" and not get_settings().ARENA_DIRECT_MODELS:
+            # Arena's direct models are paid from another balance (402 without it): the router only
+            metas = [m for m in metas if m["id"] == get_provider("arena").default_model] or [
+                {"id": get_provider("arena").default_model}]
         for meta in metas:
             value = score(meta["id"], meta)
             if value is not None:

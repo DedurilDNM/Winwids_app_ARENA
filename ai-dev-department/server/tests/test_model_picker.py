@@ -280,3 +280,35 @@ def test_the_picker_keeps_roles_chosen_by_hand(pool):
     roles = asyncio.run(go())
     assert (roles["Orchestrator"].model, roles["Orchestrator"].auto) == ("my/choice", False)
     assert roles["Architect"].auto and roles["Architect"].model  # the others are still picked
+
+
+def test_arena_offers_only_its_router_by_default(api, monkeypatch):
+    """Arena's direct models are paid from the «All models» balance: picked with $0 there they
+    answer 402 and the key looked «out of credits»."""
+    import asyncio
+
+    import httpx
+
+    from app.agents import llm, model_picker
+    from app.db import SessionLocal
+
+    transport = httpx.MockTransport(lambda r: httpx.Response(200, json={"data": [
+        {"id": "anthropic/claude-opus-5-5"}, {"id": "openai/gpt-6"}, {"id": "coding-router-preview"}]}))
+    monkeypatch.setattr(llm, "CLIENT_FACTORY", lambda p, s, b: llm.OpenAICompatible(p, s, b, transport=transport))
+    r = api.post("/api/keys", json={"provider": "arena", "key": "arena-secret-1"})
+    assert r.status_code == 201, r.text
+    me = api.get("/api/auth/me").json()
+
+    async def go():
+        async with SessionLocal() as db:
+            return await model_picker.collect(db, me["id"])
+
+    found = [c for c in asyncio.run(go()) if c["provider"] == "arena"]
+    assert [c["model"] for c in found] == ["coding-router-preview"]
+
+
+def test_a_402_from_arena_leaves_the_key_usable():
+    from app.agents import llm
+
+    assert llm.classify(402, "paid_credits_required", None, "arena")[0] == llm.REQUEST
+    assert llm.classify(402, "", None, "openrouter")[0] == llm.NO_CREDITS
