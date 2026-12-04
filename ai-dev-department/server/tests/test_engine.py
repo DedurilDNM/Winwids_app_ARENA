@@ -683,3 +683,24 @@ def test_a_custom_pick_of_arenas_router_runs_on_the_arena_key(api):
     assert (got.provider, got.model) == ("arena", "coding-router-preview")
     other = asyncio.run(department._own_provider(me["id"], AgentSpec(role="Coder", provider="custom", model="qwen")))
     assert other.provider == "custom"
+
+
+def test_a_limited_arena_key_still_takes_the_arena_model(api):
+    """A limited Arena key: the turn goes to Arena (waits or switches visibly), not quietly to «Свой»."""
+    from app.agents import department
+
+    k = _add_key(api, "arena-key-9012", provider="arena")
+
+    async def limit():
+        from app.db import SessionLocal
+        from app.models import ApiKey
+
+        async with SessionLocal() as db:
+            key = await db.get(ApiKey, k["id"])
+            key.status, key.status_reason = "limited", "429 · лимит запросов"
+            await db.commit()
+
+    asyncio.run(limit())
+    me = api.get("/api/auth/me").json()
+    got = asyncio.run(department._own_provider(me["id"], AgentSpec(role="Coder", provider="custom", model="coding-router-preview")))
+    assert got.provider == "arena"
