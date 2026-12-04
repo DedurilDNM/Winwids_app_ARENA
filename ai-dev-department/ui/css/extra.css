@@ -183,3 +183,4 @@ a.btn:hover { text-decoration: none; }
 /* «the connection is coming back» (js/api.js retries while Cloudflare's tunnel reconnects) */
 .linkbar { position: fixed; left: 50%; top: calc(var(--titlebar-h) + env(safe-area-inset-top, 0px) + 8px); transform: translateX(-50%); z-index: 95; display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-radius: var(--r-md); background: var(--surface); border: 1px solid var(--border-strong); box-shadow: var(--shadow-pop); font-size: var(--fs-sm); color: var(--text); }
 .linkbar .icon { color: var(--warn); }
+.warn-text { color: var(--warn); }

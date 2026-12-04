@@ -1,4 +1,4 @@
-// Settings: API keys (the pool), models and roles, engine, GitHub, profile, language, the desktop app.
+// Settings: API keys (the pool), Kaggle GPU accounts, models and roles, engine, GitHub, profile, language, the desktop app.
 
 import { api, auth } from "../api.js";
 import { lang, roleName, setLang, t } from "../i18n.js";
@@ -6,7 +6,7 @@ import { closeAll, mi, openMenu, sep } from "../menu.js";
 import { effortSubmenu, modelsSubmenu } from "../composer.js";
 import { $, $$, confirmBox, dialog, errorText, esc, ic, mmss, sizeText, sleep, toast } from "../ui.js";
 
-export const SECTIONS = [["keys", "Ключи API", "key-round"], ["roles", "Модели и роли", "users"], ["engine", "Движок", "cpu"],
+export const SECTIONS = [["keys", "Ключи API", "key-round"], ["kaggle", "Kaggle GPU", "server"], ["roles", "Модели и роли", "users"], ["engine", "Движок", "cpu"],
   ["github", "GitHub", "git-pull-request"], ["profile", "Профиль", "user"], ["lang", "Язык", "languages"], ["app", "Приложения", "monitor-smartphone"]];
 const ROLE_NOTE = { Orchestrator: "ведущий: разбирает задачу и раздаёт работу", Architect: "структура, решения, ADR", Coder: "пишет и правит код",
   Reviewer: "проверяет изменения", Tester: "тесты, проверки, скриншоты", Integrator: "собирает итог, коммиты, PR" };
@@ -26,6 +26,7 @@ export async function renderSettings(view, ctx, sec = "keys") {
   const timers = [];
   try {
     if (sec === "keys") await keys(box, timers);
+    if (sec === "kaggle") await kaggle(box, timers);
     if (sec === "roles") await roles(box);
     if (sec === "engine") await engine(box);
     if (sec === "github") await github(box);
@@ -134,6 +135,163 @@ export function addKey(providers, done, preset = {}) {
       } catch (x) { err.textContent = errorText(x); submit.disabled = false; }
     });
   }, { width: 460 });
+}
+
+// ------------------------------------------------------------------ Kaggle GPU accounts (the local Qwen gateway)
+
+const KAGGLE_URL = "https://www.kaggle.com/settings";
+const ACC_STATE = {
+  running: ["работает", "ok", "circle-check"], starting: ["запускается", "neutral", "loader-circle"],
+  draining: ["передаёт работу", "neutral", "refresh-cw"], ready: ["свободен", "ok", "circle"],
+  limited: ["квота кончилась", "warn", "clock"], busy: ["2 сессии заняты", "warn", "clock"],
+  invalid: ["токен не принят", "err", "circle-x"], error: ["не запустился", "err", "circle-x"], disabled: ["выключен", "neutral", "circle"],
+};
+const accPill = (s) => { const [l, c, i] = ACC_STATE[s] || [s, "neutral", "circle"]; return `<span class="pill pill--${c}">${ic(i, s === "starting" ? "spin" : "")}${esc(t(l))}</span>`; };
+const hrs = (h) => (h == null ? "?" : h >= 10 ? h.toFixed(0) : h.toFixed(1));
+const dayTime = (ts) => new Date(ts * 1000).toLocaleString(t("ru-RU"), { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+const NOT_CONNECTED = {
+  no_custom_key: "Шлюз Qwen не найден. Добавьте его в «Ключи API» как «Свой (OpenAI-совместимый)» с адресом шлюза …/v1 — раздел найдёт его сам.",
+  no_gateway: "Ни один «свой» ключ не ведёт на шлюз Qwen с аккаунтами Kaggle. Если шлюз уже в котле, его нужно обновить (ops/deploy.py).",
+  unreachable: "Шлюз Qwen сейчас не отвечает. Страница обновится сама.",
+};
+
+function gpuLine(d) {
+  const names = (st) => d.accounts.filter((a) => a.state === st).map((a) => a.name).join(", ");
+  if (d.serving) return t("GPU работает на {a}", { a: d.serving });
+  if (names("starting")) return t("GPU запускается: {a}", { a: names("starting") });
+  if (d.stopped_until) return t("GPU остановлен вручную, автозапуск с {t}", { t: new Date(d.stopped_until * 1000).toLocaleTimeString(t("ru-RU"), { hour: "2-digit", minute: "2-digit" }) });
+  if (d.gpu_wanted) return t("GPU нужен, но свободных аккаунтов нет: отвечает CPU-кластер");
+  return t("GPU выключен: запустится при следующем запросе");
+}
+
+/** The right-hand note of an account row (HTML): how long it runs, or when it can run again. */
+function accWhen(a) {
+  const now = Date.now() / 1000;
+  if (a.state === "running" && a.running_since) return `${esc(t("в работе"))} <b>${mmss(now - a.running_since)}</b>`;
+  if (a.state === "limited" && a.until) return esc(t("квота обновится {d}", { d: dayTime(a.until) }));
+  if (a.until && a.until > now && ["busy", "error"].includes(a.state)) return `${esc(t("снова через"))} <b>${mmss(a.until - now)}</b>`;
+  return "";
+}
+
+/** The detail line: the token's tail, the quota left, and the reason when the account cannot run. */
+function accDetail(a) {
+  const quota = a.quota ? t("квота {l} из {tot} ч", { l: hrs(a.quota.left_h), tot: hrs(a.quota.total_h) })
+    : a.quota_error === "unsupported" ? t("квота неизвестна") : "";
+  const why = ["invalid", "error", "draining"].includes(a.state) || !a.quota ? a.msg : "";
+  return [a.token_tail ? `<span class="mono">••••${esc(a.token_tail)}</span>` : "", esc(quota), esc(why || "")].filter(Boolean).join(" · ")
+    || esc(t("готов к запуску"));
+}
+
+async function kaggle(box, timers) {
+  box.innerHTML = `<h1>Kaggle GPU</h1><p class="lead">${esc(t("Аккаунты Kaggle, на которых шлюз Qwen запускает GPU. Аккаунт без квоты, с двумя занятыми сессиями или с отклонённым токеном пропускается: шлюз сам запускает следующий свободный, а начатый ответ продолжается на другом бэкенде без остановки хода."))}</p><div data-body><div class="empty-note">${ic("loader-circle", "spin")} ${esc(t("Спрашиваю шлюз…"))}</div></div>`;
+  const body = $("[data-body]", box);
+  let data = null;
+  const paint = () => {
+    if (!data.connected) {
+      body.innerHTML = `<div class="rows"><div class="srow"><span class="app-ic">${ic("server")}</span><div class="txt"><div class="t">${esc(t("Шлюз не подключён"))}</div><div class="d">${esc(t(NOT_CONNECTED[data.reason] || data.reason))}</div></div>${data.reason === "no_custom_key" ? `<div class="ctl"><button type="button" class="btn" data-go="#/settings/keys">${esc(t("Ключи API"))}</button></div>` : ""}</div></div>`;
+      return;
+    }
+    const accs = data.accounts || [];
+    const free = accs.filter((a) => ["ready", "running", "starting"].includes(a.state)).length;
+    const gpuOn = Boolean(data.serving) || accs.some((a) => a.state === "starting");
+    const peerErr = (data.peers || []).filter((p) => p.ok === false);
+    body.innerHTML = `<div class="keys-sum"><span class="num" data-testid="kaggle-gpu">${esc(gpuLine(data))} · ${esc(t("свободно {f} из {n}", { f: free, n: accs.length }))}</span><span class="sp"></span>
+      <button type="button" class="btn" data-gpu="${gpuOn ? "stop" : "start"}">${ic(gpuOn ? "square" : "play")}${esc(gpuOn ? t("Остановить GPU") : t("Запустить GPU"))}</button>
+      <button type="button" class="btn btn--primary" data-add aria-haspopup="dialog" data-testid="kaggle-add">${ic("plus")}${esc(t("Добавить аккаунт"))}</button></div>
+      <div class="rows" data-testid="kaggle-accounts">${accs.length ? accs.map((a) => `<div class="key-row" data-testid="kaggle-account"><div class="who"><div class="t">${esc(a.name)}${a.source === "deploy" ? ` <span class="pill pill--neutral">${esc(t("из деплоя"))}</span>` : ""}</div><div class="d" title="${esc(a.msg || "")}">${accDetail(a)}</div></div>
+        <div class="state">${accPill(a.state)}<span class="when">${accWhen(a)}</span></div>
+        <span class="ctl"><button type="button" class="btn btn--sm" data-recheck="${esc(a.name)}">${esc(t("Проверить"))}</button><button type="button" class="ib muted" data-amenu="${esc(a.name)}" aria-label="${esc(t("Действия с аккаунтом"))}" aria-haspopup="menu" aria-expanded="false">${ic("ellipsis")}</button></span></div>`).join("")
+        : `<div class="srow"><div class="txt"><div class="t">${esc(t("Аккаунтов нет"))}</div><div class="d">${esc(t("Добавьте аккаунт Kaggle: без него GPU не запускается, отвечает CPU-кластер."))}</div></div></div>`}</div>
+      <p class="muted small mt">${esc(t("Шлюз: {h}", { h: data.key?.host || "" }))}${data.min_quota_h ? ` · ${esc(t("аккаунт с квотой меньше {h} ч не запускается", { h: data.min_quota_h }))}` : ""}${peerErr.length ? ` · <span class="warn-text">${esc(t("копия на {u} не обновилась ({e}); повторю сам", { u: peerErr[0].url.split("//").pop(), e: peerErr[0].error || "?" }))}</span>` : ""}</p>`;
+  };
+  const load = async () => { data = await api.kaggle(); paint(); };
+  const first = load();
+  timers.push(setInterval(() => load().catch(() => {}), 10000));
+  timers.push(setInterval(() => data?.connected && $$(".key-row .when b", box).length && paint(), 1000));
+
+  box.addEventListener("click", async (e) => {
+    const rc = e.target.closest("[data-recheck]");
+    if (rc) {
+      rc.disabled = true;
+      rc.innerHTML = `${ic("loader-circle", "spin")}${esc(t("Проверяю"))}`;
+      try { const r = await api.updateKaggle(rc.dataset.recheck, { recheck: true }); toast(t("{a}: {s}", { a: r.account.name, s: t(ACC_STATE[r.account.state]?.[0] || r.account.state) })); } catch (err) { toast(gwError(err), { error: true }); }
+      await load().catch(() => {});
+      return;
+    }
+    const m = e.target.closest("[data-amenu]");
+    if (m) {
+      const a = data.accounts.find((x) => x.name === m.dataset.amenu);
+      openMenu(m, mi({ icon: a.enabled ? "square" : "play", label: a.enabled ? t("Выключить") : t("Включить"), cmd: "toggle" })
+        + mi({ icon: "key-round", label: t("Заменить токен"), cmd: "replace" }) + sep
+        + mi({ icon: "trash-2", html: `<span class="err-text">${esc(t("Удалить аккаунт"))}</span>`, label: "delete", cmd: "del" }), {
+        placement: "bottom", align: "end", width: 220, label: t("Действия с аккаунтом"),
+        onSelect: async (cmd) => {
+          closeAll(false);
+          try {
+            if (cmd === "toggle") await api.updateKaggle(a.name, { enabled: !a.enabled });
+            if (cmd === "replace") return addKaggle(load, a.name);
+            if (cmd === "del") {
+              if (!(await confirmBox(t("Удалить аккаунт?"), t("{a}: токен удалится со всех шлюзов, его прогон остановится.", { a: a.name }), t("Удалить")))) return;
+              await api.deleteKaggle(a.name);
+            }
+            await load();
+          } catch (err) { toast(errorText(err), { error: true }); }
+        },
+      });
+      return;
+    }
+    const g = e.target.closest("[data-gpu]");
+    if (g) {
+      if (g.dataset.gpu === "stop" && !(await confirmBox(t("Остановить GPU?"), t("Прогон на Kaggle завершится в течение минуты, автозапуск выключится на 60 минут. Ответы продолжит CPU-кластер."), t("Остановить")))) return;
+      g.disabled = true;
+      try { await (g.dataset.gpu === "stop" ? api.kaggleStop() : api.kaggleStart()); toast(g.dataset.gpu === "stop" ? t("GPU останавливается") : t("Запуск GPU: шлюз выберет свободный аккаунт")); } catch (err) { toast(errorText(err), { error: true }); }
+      await load().catch(() => {});
+      return;
+    }
+    if (e.target.closest("[data-add]")) addKaggle(load);
+  });
+  await first;
+}
+
+const GW_ERRORS = [[/did not accept this token/, "Kaggle не принял этот токен (неверный, истёк или отозван)."],
+  [/belongs to Kaggle user (\S+)/, "Токен принадлежит другому пользователю Kaggle: {1}."],
+  [/could not check the token/, "Не удалось проверить токен в Kaggle сейчас. Попробуйте через минуту."],
+  [/does not look like a Kaggle API token|kaggle\.json must hold/, "Это не похоже на токен Kaggle API или kaggle.json."],
+  [/already added/, "Этот аккаунт уже добавлен: замените его токен в меню аккаунта."]];
+/** The gateway's (English) error in the interface language. */
+function gwError(err) {
+  const msg = err?.detail || "";
+  for (const [re, text] of GW_ERRORS) { const m = msg.match(re); if (m) return t(text, { 1: m[1] }); }
+  return errorText(err);
+}
+
+/** The «add a Kaggle account» dialog; with `name`: a new token for that account. */
+function addKaggle(done, name = "") {
+  dialog(name ? t("Новый токен: {a}", { a: name }) : t("Аккаунт Kaggle"), (body, close) => {
+    body.innerHTML = `<form class="dlg-form"><ol class="gh-steps"><li>${esc(t("Откройте"))} <a href="${KAGGLE_URL}" target="_blank" rel="noopener noreferrer">${esc(t("настройки Kaggle"))} ${ic("external-link", "icon--xs")}</a> → API → ${esc(t("создайте токен"))}.</li><li>${esc(t("Аккаунт должен быть подтверждён по телефону: иначе Kaggle не даёт GPU и интернет."))}</li><li>${esc(t("Вставьте токен (KGAT_…) или содержимое kaggle.json."))}</li></ol>
+      <label class="lbl">${esc(t("Токен"))}<input class="input input--full mono" type="password" autocomplete="off" required minlength="16" data-token data-testid="kaggle-token" placeholder="KGAT_…"></label>
+      <label class="lbl" ${name ? "hidden" : ""}>${esc(t("Имя пользователя Kaggle (необязательно, для сверки)"))}<input class="input input--full mono" data-user maxlength="50" autocomplete="off" value="${esc(name)}"></label>
+      <p class="muted small">${esc(t("Токен уходит прямо на шлюз: он проверяет его в Kaggle и хранит на своих машинах. AIDD его не хранит, назад он не возвращается — виден только по последним 4 символам."))}</p>
+      <div class="dlg-acts"><span class="pop-err err-text"></span><button type="button" class="btn" data-no>${esc(t("Отмена"))}</button><button type="submit" class="btn btn--primary" data-testid="kaggle-submit">${esc(t("Проверить и добавить"))}</button></div></form>`;
+    $("[data-no]", body).onclick = () => close();
+    $("form", body).addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const err = $(".pop-err", body);
+      const submit = $("[type=submit]", body);
+      err.textContent = t("Шлюз проверяет токен в Kaggle…");
+      submit.disabled = true;
+      try {
+        const r = await api.addKaggle({ token: $("[data-token]", body).value.trim(), user: $("[data-user]", body).value.trim(), replace: Boolean(name) });
+        const st = r.account?.state;
+        toast(st === "ready" || st === "running" || st === "starting" ? t("Аккаунт {a} добавлен", { a: r.account.name }) : t("Аккаунт {a} добавлен, сейчас: {s}", { a: r.account?.name, s: t(ACC_STATE[st]?.[0] || st) }));
+        close(true);
+        done().catch(() => {});
+      } catch (x) {
+        err.textContent = gwError(x);
+        submit.disabled = false;
+      }
+    });
+  }, { width: 500 });
 }
 
 // ------------------------------------------------------------------ roles
