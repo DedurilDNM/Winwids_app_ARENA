@@ -147,6 +147,9 @@ class RunAccess:
     # model name -> the routes left after a switch: the rest of the run stays on the model that works
     reroute: dict[str, list[dict]] = field(default_factory=dict)
     created: float = field(default_factory=time.monotonic)
+    # a router (Arena) failed a request with 400: 1 = thinking blocks dropped from the history,
+    # 2 = also the older images; kept for the rest of the run once it was needed
+    sanitize: int = 0
 
 
 _RUNS: dict[str, RunAccess] = {}
@@ -277,6 +280,49 @@ def for_model(body: dict, model: str) -> dict:
     return out
 
 
+def without_old_images(body: dict) -> dict:
+    """Images of earlier messages (screenshots looked at before) become a line of text; the last
+    message keeps its images. A router may hand a long history to a model without vision."""
+    messages = body.get("messages") or []
+
+    def strip(blocks):
+        out = []
+        for b in blocks:
+            if isinstance(b, dict) and b.get("type") == "image":
+                out.append({"type": "text", "text": "[an image seen earlier, left out of the history]"})
+            elif isinstance(b, dict) and b.get("type") == "tool_result" and isinstance(b.get("content"), list):
+                out.append(dict(b, content=strip(b["content"])))
+            else:
+                out.append(b)
+        return out
+
+    return dict(body, messages=[dict(m, content=strip(m["content"])) if i < len(messages) - 1
+                                and isinstance(m.get("content"), list) else m for i, m in enumerate(messages)])
+
+
+def request_shape(body: dict) -> str:
+    """«thinking=3 images=2 tools=31»: what a failed request carried (no content)."""
+    thinking = images = 0
+
+    def walk(blocks):
+        nonlocal thinking, images
+        for b in blocks or []:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") in ("thinking", "redacted_thinking"):
+                thinking += 1
+            elif b.get("type") == "image":
+                images += 1
+            elif b.get("type") == "tool_result" and isinstance(b.get("content"), list):
+                walk(b["content"])
+
+    for m in body.get("messages") or []:
+        if isinstance(m.get("content"), list):
+            walk(m["content"])
+    return (f"messages={len(body.get('messages') or [])} thinking={thinking} images={images} "
+            f"tools={len(body.get('tools') or [])} thinking_on={bool(body.get('thinking'))}")
+
+
 class _Routes:
     """Where one request may go: the model asked for (or where an earlier request of the run moved
     it), the role's fallbacks, then - once - the strongest model of another provider with a free key."""
@@ -290,6 +336,7 @@ class _Routes:
         self.index = 0
         self.auto_tried = not bool(getattr(get_settings(), "ENGINE_AUTO_FALLBACK", True))
         self.max_out: dict[tuple[str, str], int] = {}  # max_tokens a 413 showed the model can take
+        self.sanitize = access.sanitize
 
     @property
     def provider(self) -> str:
@@ -303,10 +350,15 @@ class _Routes:
         return self.index < len(self.options) - 1 or not self.auto_tried
 
     def body(self) -> dict:
-        return self._body if self.model == self.requested else for_model(self._body, self.model)
+        out = self._body if self.model == self.requested else for_model(self._body, self.model)
+        if self.sanitize >= 1:
+            out = for_model(out, self.model)
+        if self.sanitize >= 2:
+            out = without_old_images(out)
+        return out
 
     def raw(self) -> bytes:
-        if self.model == self.requested:
+        if self.model == self.requested and not self.sanitize:
             return self._raw
         return json.dumps(self.body(), ensure_ascii=False).encode()
 
@@ -435,9 +487,11 @@ async def _forward(token: str, request: Request, path: str) -> Response:
                 logger.info("Engine proxy: %s key …%s has no Anthropic API; translating to OpenAI", provider, lease.tail)
                 continue
             outcome, retry = llm.classify(upstream.status_code, message, upstream.headers, lease.provider.id)
-            logger.warning("Engine proxy: %s %s model=%s -> HTTP %s (%s): %s", provider,
+            trace = next((upstream.headers[h] for h in ("x-arena-trace-id", "request-id", "x-request-id")
+                          if h in upstream.headers), "")
+            logger.warning("Engine proxy: %s %s model=%s -> HTTP %s (%s) ~%s tokens%s: %s", provider,
                            "OpenAI protocol" if openai_mode else "Anthropic API", model, upstream.status_code,
-                           outcome, message[:300])
+                           outcome, estimate_tokens(send_body), f" trace={trace}" if trace else "", message[:300])
             await key_pool.release(lease, outcome, status=upstream.status_code, retry_after=retry)
             if outcome in KEY_PROBLEMS:
                 logger.info("Engine proxy: %s key …%s -> %s; trying another key", provider, lease.tail, outcome)
@@ -449,6 +503,18 @@ async def _forward(token: str, request: Request, path: str) -> Response:
             if (upstream.status_code == 404 and "model" in message.lower() and routes.more()
                     and await routes.advance("модель не найдена")):
                 continue  # e.g. a fallback model the aggregator no longer has
+            if (not openai_mode and upstream.status_code == 400 and routes.sanitize < 2
+                    and "model request failed" in message.lower()):
+                # Arena's router answers a bare «The model request failed» when the model it chose cannot
+                # take the request. Likely causes: a long history with thinking blocks signed by another model
+                # (the router switches models) and screenshots for a model without vision. Same request
+                # without them; the run keeps that from now on.
+                logger.info("Engine proxy: run=%s %s:%s rejected the request (%s); retrying without %s",
+                            access.run_id, provider, model, request_shape(routes.body()),
+                            "thinking blocks" if routes.sanitize == 0 else "older images")
+                routes.sanitize += 1
+                access.sanitize = max(access.sanitize, routes.sanitize)
+                continue
             if upstream.status_code == 413:
                 # «request too large»: on Groq's free tier it is the per-minute token limit (TPM, 6-12k)
                 # smaller than one Claude Code request (system prompt + tools ≈ 15-25k tokens). Waiting
