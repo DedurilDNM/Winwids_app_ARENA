@@ -252,7 +252,7 @@ textarea:focus-visible, input:focus-visible { outline: none; }
 .step-row[data-s="ok"] .st { color: var(--ok); }
 .step-row[data-s="err"] .st { color: var(--err); }
 .step-row[data-s="run"] .st { color: var(--text-muted); }
-.step-row .tool { width: 72px; flex: none; color: var(--text); }
+.step-row .tool { min-width: 72px; flex: none; color: var(--text); }
 .step-row .tgt { color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .step-row .meta { margin-left: auto; padding-left: var(--s3); color: var(--text-muted); white-space: nowrap; font-family: var(--font-ui); font-size: var(--fs-xs); }
 .step-row .meta .add { color: var(--ok); } .step-row .meta .del { color: var(--err); }

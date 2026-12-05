@@ -277,3 +277,24 @@ def test_the_builtin_agents_get_websearch_too(api, monkeypatch, tmp_path):
     api.patch(f"/api/search/keys/{api.get('/api/search/keys').json()['keys'][0]['id']}", json={"disabled": True})
     text, is_error = asyncio.run(run_tool(ctx, "WebSearch", {"query": "ai"}))
     assert is_error and "failed" in text
+
+
+def test_shell_check_prints_who_answered_without_secrets(api, monkeypatch, capsys):
+    """`python -m app.websearch "query"` on the server: the same search agents run, per user with keys."""
+    import asyncio
+
+    from app.websearch import __main__ as check
+
+    _clear(api)
+    monkeypatch.setattr(ws.get_settings(), "SEARCH_DUCKDUCKGO", False)
+    _install(monkeypatch, {"api.tavily.com": TAVILY_OK})
+    _add(api, "tavily", "tvly-shell-2222")
+    assert asyncio.run(check.main("fastapi latest version")) == 0
+    out = capsys.readouterr().out
+    assert "OK: Tavily answered" in out and "https://t.example/1" in out and "tvly-shell" not in out
+
+    _install(monkeypatch, {"api.tavily.com": httpx.Response(401, json={"detail": {"error": "Unauthorized"}})})
+    assert asyncio.run(check.main("fastapi latest version")) == 1
+    out = capsys.readouterr().out
+    assert "skipped Tavily" in out and "FAILED" in out and "tvly-shell" not in out
+    _clear(api)

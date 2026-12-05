@@ -34,10 +34,11 @@ ROLE_TOOLS = {
     "Architect": ["Read", "Write", "Edit", "Glob", "Grep", "WebSearch", "WebFetch", "Skill", "TodoWrite", "SendFile",
                   "Screenshot"],
     "Coder": ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "WebSearch", "WebFetch", "Skill", "TodoWrite", "SendFile",
-              "Screenshot"],
+              "Screenshot", "Preview"],
     "Reviewer": ["Read", "Glob", "Grep", "Bash", "Skill", "Screenshot"],
     "Tester": ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "Skill", "SendFile", "Screenshot"],
-    "Integrator": ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "Skill", "TodoWrite", "SendFile", "Screenshot"],
+    "Integrator": ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "Skill", "TodoWrite", "SendFile", "Screenshot",
+                   "Preview"],
 }
 # the tools that existed before tools_seen was kept: a role saved then gets the newer ones
 TOOLS_BEFORE_SEEN = {"Read", "Write", "Edit", "Glob", "Grep", "Bash", "WebFetch", "TodoWrite", "Skill", "SendFile", "Task"}
@@ -108,6 +109,7 @@ class RunState:
     sem: asyncio.Semaphore
     counters: dict[str, int] = field(default_factory=lambda: {"tokens_in": 0, "tokens_out": 0})
     children: dict[str, int] = field(default_factory=dict)
+    chat_id: int | None = None  # the chat whose own folder this is (its previews get a link in the chat)
 
     async def alive(self) -> bool:
         return self.run_id not in _STOP
@@ -160,7 +162,8 @@ async def _run_node(st: RunState, role: str, prompt: str, agent_id: str, parent:
                       emit=emit, spawn=spawn if can_spawn else None,
                       reserve=(lambda: st.child_id(agent_id)) if can_spawn else None,
                       bash_timeout=float(_s("AGENT_BASH_TIMEOUT_SECONDS", 120)),
-                      sandbox=str(_s("AGENT_BASH_SANDBOX", "auto")), user_id=st.user_id)
+                      sandbox=str(_s("AGENT_BASH_SANDBOX", "auto")), user_id=st.user_id,
+                      chat_id=getattr(st, "chat_id", None))
     ctx.available_roles = [r for r in st.specs if r != role]
 
     async def on_wait(provider: str) -> None:
@@ -309,11 +312,12 @@ async def execute(run_id: int, resume: bool = False) -> None:
         await db.commit()
         user_id, prompt, lead = run.user_id, run.prompt, run.lead_role
         mode, model, chat_id, effort = run.mode or "department", run.model, run.chat_id, run.effort
+        phase = run.phase
         ws = Path(run.workspace)
         had_base = run.base_commit is not None
     ask = RESUME_NOTE + prompt if resume else prompt  # what the lead gets; the turn keeps the user's text
     ws.mkdir(parents=True, exist_ok=True)
-    st = RunState(run_id, user_id, ws, specs, asyncio.Semaphore(int(_s("AGENT_MAX_PARALLEL", 4))))
+    st = RunState(run_id, user_id, ws, specs, asyncio.Semaphore(int(_s("AGENT_MAX_PARALLEL", 4))), chat_id=chat_id)
     if chat_id:
         try:
             await _prepare_repo(chat_id, user_id, ws, st)
@@ -349,7 +353,14 @@ async def execute(run_id: int, resume: bool = False) -> None:
         logger.info("Run %s: lead %s on %s:%s (mode %s)", run_id, role, spec.provider, spec.model, mode)
         from app.engine import claude_code
 
-        if await claude_code.should_use(await _user_engine(user_id), spec):
+        if mode == "super":  # plan -> the user approves -> a team builds it (app/agents/super_agent.py)
+            from app.agents import super_agent
+
+            use_cc = await claude_code.should_use(await _user_engine(user_id), spec)
+            chat = await _get_chat(chat_id) if chat_id else None
+            text = await super_agent.run(st, role, spec, prompt, phase=phase or "plan", chat=chat, use_cc=use_cc,
+                                         history=history, resume=resume, plan=await last_plan(chat_id, run_id))
+        elif await claude_code.should_use(await _user_engine(user_id), spec):
             chat = await _get_chat(chat_id) if chat_id else None
             text = await claude_code.run_turn(st, role, spec, ask, mode=mode, chat=chat, history=history)
         else:
@@ -388,6 +399,24 @@ async def _close_turn(run_id: int, chat_id: int | None, ws: Path, prompt: str, s
         logger.debug("Run %s: no end snapshot", run_id, exc_info=True)
     if chat_id:
         await _touch_chat(chat_id)
+
+
+async def last_plan(chat_id: int | None, before_run: int) -> dict | None:
+    """The «Super agent» plan of the chat's turn right before this one (the plan the user answers or
+    approves), or None."""
+    if not chat_id:
+        return None
+    from app.db import SessionLocal
+
+    async with SessionLocal() as db:
+        prev = (await db.execute(select(AgentRun).where(AgentRun.chat_id == chat_id, AgentRun.id < before_run)
+                                 .order_by(AgentRun.id.desc()).limit(1))).scalar()
+        if prev is None or prev.mode != "super" or (prev.phase or "plan") != "plan":
+            return None
+        ev = (await db.execute(select(AgentRunEvent).where(AgentRunEvent.run_id == prev.id,
+                                                           AgentRunEvent.type == "super_plan")
+                               .order_by(AgentRunEvent.id.desc()).limit(1))).scalar()
+        return dict(ev.data.get("plan") or {}) if ev is not None else None
 
 
 async def _user_engine(user_id: int) -> str | None:
@@ -471,13 +500,13 @@ async def _touch_chat(chat_id: int) -> None:
 
 async def create_run(db, user_id: int, prompt: str, title: str = "", lead_role: str = "Orchestrator", *,
                      chat=None, mode: str = "department", model: str | None = None,
-                     effort: str | None = None) -> AgentRun:
+                     effort: str | None = None, phase: str | None = None) -> AgentRun:
     specs = await role_specs(db, user_id)
     if lead_role not in specs and not await has_keys(db, user_id):
         raise ValueError("The key pool is empty: add a key of any aggregator first")
     run = AgentRun(user_id=user_id, prompt=prompt, title=(title or prompt.splitlines()[0])[:200], lead_role=lead_role,
                    chat_id=chat.id if chat is not None else None, mode=mode, model=model or None,
-                   effort=effort or None)
+                   effort=effort or None, phase=phase)
     db.add(run)
     await db.commit()
     await db.refresh(run)

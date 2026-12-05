@@ -154,6 +154,11 @@ class RunAccess:
     # a router (Arena) failed a request with 400: 1 = thinking blocks dropped from the history,
     # 2 = also the older images; kept for the rest of the run once it was needed
     sanitize: int = 0
+    agent_id: str = "lead"  # whose files and previews these are (the chat's events)
+    # a «Super agent» executor works in its own copy of the project: the files it shows are collected
+    # here and shown once its work is merged into the chat's folder (None = show them right away)
+    defer_files: list | None = None
+    chat_id: int | None = None  # the chat whose folder this is (its preview gets a link in the chat)
 
 
 _RUNS: dict[str, RunAccess] = {}
@@ -691,9 +696,15 @@ async def sendfile(token: str, request: Request) -> dict:
 
     ctx = ToolContext(workspace=access.workspace, role="Engine", emit=emit, sandbox="off")
     text, is_error = await run_tool(ctx, "SendFile", {"path": args.get("path"), "caption": args.get("caption")})
+    if access.defer_files is not None and not is_error:
+        for e in events:
+            if e.get("path") not in [f.get("path") for f in access.defer_files]:
+                access.defer_files.append(e)
+        return {"text": f"Noted: {events[0]['path'] if events else args.get('path')} will be shown to the user once "
+                        "your part is merged into the project.", "is_error": False}
     if access.emit is not None:
         for e in events:
-            await access.emit(str(args.get("agent_id") or "lead"), e)
+            await access.emit(access.agent_id, e)
     return {"text": str(text), "is_error": is_error}
 
 
@@ -704,7 +715,8 @@ async def screenshot(token: str, request: Request) -> dict:
     from app.agents.tools import ToolContext, run_tool
 
     ctx = ToolContext(workspace=access.workspace, role="Engine", sandbox="off")
-    text, is_error = await run_tool(ctx, "Screenshot", {k: args[k] for k in ("path", "viewport", "full_page") if k in args})
+    text, is_error = await run_tool(ctx, "Screenshot", {k: args[k] for k in ("path", "url", "viewport", "full_page")
+                                                        if k in args})
     images = [{"mime": kind, "data": data} for kind, data in getattr(text, "images", [])]
     return {"text": str(text), "is_error": is_error, "images": images}
 
@@ -722,3 +734,29 @@ async def websearch(token: str, request: Request) -> dict:
         n = 8
     out = await web_search(access.user_id, str(args.get("query") or ""), max_results=n, recency=args.get("recency"))
     return {"text": out.text(), "is_error": not out.ok}
+
+
+@router.post("/{token}/aidd/preview")
+async def preview(token: str, request: Request) -> dict:
+    """Start (or restart, or stop) the live preview of a service the agent built: a command that listens
+    on $PORT in the project folder. In the chat's own folder the user gets a link to click."""
+    access = _access(token)
+    args = await request.json()
+    from app.agents import preview as pv
+
+    try:
+        if args.get("stop"):
+            await pv.stop(pv.key_for(access.workspace, access.chat_id))
+            return {"text": "The preview is stopped.", "is_error": False}
+        p = await pv.start(access.workspace, str(args.get("command") or ""), cwd=str(args.get("cwd") or "."),
+                           path=str(args.get("path") or "/"), chat_id=access.chat_id, user_id=access.user_id,
+                           title=str(args.get("title") or "")[:120])
+    except pv.PreviewError as exc:
+        return {"text": f"Preview failed: {exc}", "is_error": True}
+    text = (f"Running: {p.local_url}{p.path.lstrip('/')} (pid {p.pid}). Check it with Screenshot "
+            f"(url {p.local_url}{p.path.lstrip('/')}) or curl. Last output:\n{p.tail(15)}")
+    if access.chat_id and access.defer_files is None and access.emit is not None:
+        await access.emit(access.agent_id, {"type": "preview", "title": p.title, "path": p.path,
+                                            "command": p.command[:300]})
+        text += "\nThe user has a link to open it."
+    return {"text": text, "is_error": False}

@@ -197,6 +197,16 @@ class Turn {
       return;
     }
     if (e.type === "attachment") { this.put(attachmentCard(this.sv.chatId, d)); return; }
+    if (e.type === "super_plan") { this.planCard = this.put(planCard(d.plan || {}, this)); this.paintApprove(); return; }
+    if (e.type === "super_team") { this.board = new Board(this, d); return; }
+    if (e.type === "super_part" || e.type === "super_judge" || e.type === "super_phase") {
+      if (!this.board) this.board = new Board(this, {});
+      const text = this.board.apply(e.type, d);
+      if (live && text) this.sv.setLive({ state: "typing", text: `Super agent: ${text}` });
+      return;
+    }
+    if (e.type === "super_report") { this.put(reportCard(d)); return; }
+    if (e.type === "preview") { this.put(previewCard(this.sv.chatId, d)); return; }
     if (e.type === "key_rotation") { this.note(t("Ключ ••••{a} упёрся в лимит — запросы перешли на ••••{b}", { a: d.from_tail, b: d.to_tail }), "key-round"); return; }
     if (e.type === "model_switch") { this.note(t("Модель {a} недоступна ({why}) — работаю на {b}", { a: d.from, why: d.reason, b: d.to }), "refresh-cw"); return; }
     if (e.type === "resumed") { this.note(t("Сервер перезапускался — продолжаю с места остановки"), "refresh-cw"); return; }
@@ -205,6 +215,23 @@ class Turn {
       this.note(d.status === "started" ? t("Роли ещё не настроены — подбираю самые сильные доступные модели…")
         : `${t("Модели")}: ${(d.assignments || []).map((x) => `${roleName(x.role)} — ${x.model}`).join(", ")}`, "users");
     }
+  }
+
+  // the plan's «Утвердить»: only on the chat's last turn, when it is a finished plan and nothing runs
+  setApprove(state) { this.approveState = state; this.paintApprove(); }
+
+  paintApprove() {
+    const box = this.planCard && $(".sp-acts", this.planCard);
+    if (!box) return;
+    const st = this.approveState || "old";
+    box.innerHTML = st === "approve" ? `<button type="button" class="btn btn--primary" data-approve data-testid="approve-plan">${ic("play")}${esc(t("Утвердить и запустить"))}</button><span class="muted">${esc(t("Правки — напишите сообщением, ведущий переделает план"))}</span>`
+      : st === "approved" ? `<span class="sp-ok">${ic("circle-check")}${esc(t("План утверждён — команда работает ниже"))}</span>` : "";
+    box.hidden = !box.innerHTML;
+    const b = $("[data-approve]", box);
+    if (b) b.addEventListener("click", async () => {
+      b.disabled = true;
+      try { await api.approvePlan(this.sv.chatId, this.id); await this.sv.afterSend(); } catch (err) { b.disabled = false; toast(errorText(err), { error: true }); }
+    });
   }
 
   async finish(data) {
@@ -235,6 +262,133 @@ function changesCard(ch, runId, sv) {
     const f = e.target.closest("[data-file]");
     if (f) sv.openChanges(runId, f.dataset.file);
     if (e.target.closest("[data-open]")) sv.openChanges(runId);
+  });
+  return card;
+}
+
+// ------------------------------------------------------------------ «Super agent»
+
+const PART_STATUS = {
+  building: (d) => (d.candidate > 1 ? t("строит вариант {n}", { n: d.candidate }) : t("строит")),
+  review: (d) => (d.round ? t("ревью · раунд {n}", { n: d.round + 1 }) : t("ревью")),
+  reviewed: (d) => (d.verdict === "pass" ? t("ревью пройдено") : d.verdict === "rework" ? t("на доработку") : t("ревью без вердикта")),
+  rework: (d) => t("доработка {n}", { n: d.round || 1 }),
+  judging: () => t("судья сравнивает варианты"),
+  merging: (d) => t("слияние: конфликты в {n} файл.", { n: (d.conflicts || []).length }),
+  merged: (d) => (d.verdict === "pass" ? t("готово") : t("готово, есть замечания")),
+  failed: (d) => t("не получилось: {e}", { e: d.error || "" }),
+};
+const PART_ICON = { merged: "circle-check", failed: "circle-x" };
+const PHASE_TEXT = {
+  wave: (d) => t("Волна {a} из {b}: части {p}", { a: d.wave, b: d.of, p: (d.parts || []).join(", ") }),
+  fix: (d) => t("Исправления после финальной проверки · {n}", { n: d.round }),
+  final_review: (d) => (d.round > 1 ? t("Финальная проверка · {n}", { n: d.round }) : t("Финальная проверка")),
+  sync: () => t("Переношу результат в папку проекта"),
+  finish: () => t("Ведущий запускает превью и пишет отчёт"),
+};
+
+function planCard(plan, turn) {
+  const parts = plan.parts || [];
+  const list = (items, icon = "circle") => `<ul class="sp-list">${items.map((c) => `<li>${ic(icon)}<span>${esc(c)}</span></li>`).join("")}</ul>`;
+  const kind = { service: t("сервис — откроется по ссылке из чата"), static: t("страница — откроется в чате"), none: t("без превью") }[plan.preview?.kind] || "";
+  const card = h(`<section class="card sp-plan" data-testid="super-plan" aria-label="${esc(t("План Super agent"))}">
+    <div class="card-head">${ic("list-checks")}<span class="ttl">${esc(plan.title || t("План"))}</span><span class="muted">${esc(tn(parts.length, "{n} часть", "{n} части", "{n} частей"))}</span></div>
+    <div class="sp-body">
+      ${plan.goal ? `<p class="sp-goal">${esc(plan.goal)}</p>` : ""}
+      ${plan.stack ? `<div class="sp-meta muted">${esc(plan.stack)}</div>` : ""}
+      ${plan.questions?.length ? `<div class="sp-q"><div class="sp-h">${ic("circle-help")}${esc(t("Вопросы ведущего — ответьте сообщением"))}</div>${list(plan.questions, "circle-help")}</div>` : ""}
+      <ol class="sp-parts">${parts.map((p) => `<li class="sp-part" data-testid="super-part">
+        <div class="sp-ph"><span class="pid">${esc(p.id)}</span><b>${esc(p.title)}</b>${p.hard ? `<span class="tag" data-tip="${esc(t("Строят две модели, судья выбирает лучшее"))}">${esc(t("сложная · 2 варианта + судья"))}</span>` : ""}${p.depends_on?.length ? `<span class="muted">${esc(t("после {p}", { p: p.depends_on.join(", ") }))}</span>` : ""}</div>
+        ${p.task ? `<div class="sp-task">${esc(p.task.length > 420 ? `${p.task.slice(0, 420)}…` : p.task)}</div>` : ""}
+        <div class="sp-h">${esc(t("Критерии приёмки"))}</div>${list(p.criteria || [])}
+        <div class="sp-skills">${ic("plug")}${p.skills?.length ? p.skills.map((x) => `<span class="sk">${esc(x)}</span>`).join("") : `<span class="muted">${esc(t("без скиллов"))}</span>`}</div>
+      </li>`).join("")}</ol>
+      ${plan.integration_criteria?.length ? `<div class="sp-h">${esc(t("Проверка целого"))}</div>${list(plan.integration_criteria)}` : ""}
+      ${kind ? `<div class="sp-line">${ic("monitor-smartphone")}<span><b>${esc(t("Превью"))}:</b> ${esc(kind)}${plan.preview?.how ? ` · <span class="mono">${esc(plan.preview.how)}</span>` : ""}</span></div>` : ""}
+      ${plan.new_skills?.length ? `<div class="sp-line">${ic("plug")}<span><b>${esc(t("Предлагаю скиллы"))}:</b> ${plan.new_skills.map((x) => `${esc(x.name)}${x.why ? ` — ${esc(x.why)}` : ""}`).join("; ")}. <span class="muted">${esc(t("Сам не устанавливаю: добавьте в «Плагинах», если нужно."))}</span></span></div>` : ""}
+      ${plan.assumptions?.length ? `<details class="sp-more"><summary>${esc(t("Решения ведущего ({n})", { n: plan.assumptions.length }))}</summary>${list(plan.assumptions, "info")}</details>` : ""}
+      ${plan.risks?.length ? `<details class="sp-more"><summary>${esc(t("Риски ({n})", { n: plan.risks.length }))}</summary>${list(plan.risks, "info")}</details>` : ""}
+    </div>
+    <div class="sp-acts" hidden></div>
+  </section>`);
+  return card;
+}
+
+class Board {
+  constructor(turn, d) {
+    this.turn = turn;
+    this.rows = {};
+    const team = [d.lead && `${t("ведущий и ревью")}: ${d.lead}`, d.builder && `${t("исполнители")}: ${d.builder}`,
+      d.alt && `${t("второй вариант")}: ${d.alt}`].filter(Boolean).join(" · ");
+    this.el = turn.put(h(`<section class="card sp-board" data-testid="super-board"><div class="card-head">${ic("users")}<span class="ttl">${esc(t("Super agent · команда"))}</span><span class="muted sp-phase"></span></div>
+      ${team ? `<div class="sp-team muted">${esc(team)}${d.parallel ? ` · ${esc(t("параллельно до {n}", { n: d.parallel }))}` : ""}</div>` : ""}<div class="sp-rows"></div></section>`));
+    for (const p of d.parts || []) this.row(p.id, p.title, p.hard);
+  }
+
+  row(id, title, hard) {
+    if (this.rows[id]) return this.rows[id];
+    const el = h(`<div class="sp-row" data-s="todo" data-testid="super-row"><div class="sp-rh"><span class="st">${ic("circle")}</span><span class="pid">${esc(id)}</span><span class="t">${esc(title || "")}${hard ? ` <span class="tag">${esc(t("2 варианта"))}</span>` : ""}</span><span class="what muted">${esc(t("ждёт"))}</span></div><div class="sp-notes"></div></div>`);
+    $(".sp-rows", this.el).appendChild(el);
+    this.rows[id] = el;
+    return el;
+  }
+
+  apply(type, d) {
+    if (type === "super_phase") {
+      const text = (PHASE_TEXT[d.phase] || (() => ""))(d);
+      $(".sp-phase", this.el).textContent = text;
+      return text;
+    }
+    const row = this.row(d.part);
+    const notes = $(".sp-notes", row);
+    if (type === "super_judge") {
+      notes.appendChild(h(`<div class="sp-note">${ic("badge-check")}<span>${esc(t("Судья выбрал вариант {n} ({m})", { n: d.winner, m: d.model || "" }))}${d.why ? `: ${esc(d.why)}` : ""}</span></div>`));
+      return `${d.part}: ${t("судья выбрал вариант {n}", { n: d.winner })}`;
+    }
+    const text = (PART_STATUS[d.status] || (() => d.status))(d);
+    row.dataset.s = d.status === "merged" ? "ok" : d.status === "failed" ? "err" : "run";
+    $(".st", row).innerHTML = PART_ICON[d.status] ? ic(PART_ICON[d.status]) : ic("loader-circle", "spin");
+    $(".what", row).textContent = text + (d.model && d.status === "building" ? ` · ${d.model}` : "");
+    if ((d.status === "reviewed" && d.verdict === "pass") || d.status === "merged") {
+      for (const u of notes.querySelectorAll(".sp-issues:not(.fixed)")) { u.classList.add("fixed"); u.title = t("исправлено на доработке"); }
+    }
+    if (d.status === "reviewed" && d.verdict !== "pass" && d.issues?.length) {
+      notes.appendChild(h(`<ul class="sp-issues">${d.issues.slice(0, 4).map((x) => `<li><span class="sev" data-s="${esc(x.severity)}">${esc(x.severity)}</span>${x.where ? `<span class="mono">${esc(x.where)}</span> ` : ""}${esc(x.problem)}</li>`).join("")}</ul>`));
+    }
+    return `${d.part}: ${text}`;
+  }
+}
+
+function reportCard(d) {
+  const ok = d.verdict === "pass";
+  const rows = d.criteria || [];
+  const done = rows.filter((r) => r.ok).length;
+  const card = h(`<section class="card sp-report" data-testid="super-report"><div class="card-head">${ic("badge-check")}<span class="ttl">${esc(t("Итог проверки"))}</span><span class="sp-verdict" data-v="${ok ? "pass" : "rework"}">${esc(ok ? t("всё принято") : t("есть замечания"))} · ${esc(t("{a} из {b}", { a: done, b: rows.length }))}</span></div>
+    <ul class="sp-res">${rows.map((r) => `<li data-ok="${r.ok === true ? "1" : r.ok === false ? "0" : ""}">${ic(r.ok === true ? "circle-check" : r.ok === false ? "circle-x" : "circle")}<span>${esc(r.text)}${r.evidence ? `<span class="muted"> — ${esc(r.evidence)}</span>` : ""}</span></li>`).join("")}</ul>
+    ${d.tests ? `<div class="sp-line">${ic("square-terminal")}<span class="mono">${esc(d.tests)}</span></div>` : ""}
+    ${(d.parts || []).some((p) => p.status !== "merged") ? `<div class="sp-line err-text">${ic("circle-x")}<span>${esc(t("Не вошли: {p}", { p: d.parts.filter((p) => p.status !== "merged").map((p) => `${p.id} ${p.title}`).join(", ") }))}</span></div>` : ""}
+    ${d.over_time ? `<div class="sp-line">${ic("clock")}<span>${esc(t("Время вышло (SUPER_MAX_HOURS): отчёт по тому, что успели"))}</span></div>` : ""}
+  </section>`);
+  return card;
+}
+
+function previewCard(chatId, d) {
+  const card = h(`<section class="card sp-preview att" data-testid="preview"><div class="card-head">${ic("monitor-smartphone")}<span class="ttl">${esc(d.title || t("Сервис"))}</span><span class="muted">${esc(t("запущен на сервере"))}</span><div class="acts"><button type="button" class="btn btn--sm btn--primary" data-open>${ic("external-link")}${esc(t("Открыть"))}</button><button type="button" class="btn btn--sm" data-show>${ic("eye")}${esc(t("Показать здесь"))}</button></div></div>${d.command ? `<div class="att-cap mono">${esc(d.command)}</div>` : ""}<div class="att-view" hidden></div></section>`);
+  const view = $(".att-view", card);
+  card.addEventListener("click", async (e) => {
+    if (e.target.closest("[data-open]")) {
+      const w = window.open("", "_blank"); // before the request: a popup opened later is blocked
+      try {
+        const r = await api.appLink(chatId);
+        if (w) { w.opener = null; w.location.href = r.url; } else window.location.assign(r.url);
+      } catch (err) { w?.close(); toast(errorText(err), { error: true }); }
+    }
+    if (e.target.closest("[data-show]")) {
+      if (!view.hidden) { view.hidden = true; view.innerHTML = ""; return; }
+      view.hidden = false;
+      view.innerHTML = `<div class="mempty">${esc(t("Запускаю…"))}</div>`;
+      try { view.innerHTML = frame((await api.appLink(chatId)).url, "frame"); } catch (err) { view.innerHTML = `<div class="mempty">${esc(errorText(err))}</div>`; }
+    }
   });
   return card;
 }
@@ -328,6 +482,7 @@ export async function renderChat(view, ctx, chatId) {
       paintLive();
     },
     openChanges: (runId, path) => openChanges(runId, path),
+    async afterSend() { stick = true; liveState = null; await refresh(true); toBottom(); },
   };
 
   function paintLive() {
@@ -494,6 +649,12 @@ export async function renderChat(view, ctx, chatId) {
     }
     const was = running;
     running = chat.status === "running";
+    chat.turns.forEach((td, i) => {
+      const next = chat.turns[i + 1];
+      const plan = td.mode === "super" && (td.phase || "plan") === "plan";
+      turns.get(td.id)?.setApprove(!plan ? "old" : next ? (next.mode === "super" && next.phase === "execute" ? "approved" : "old")
+        : td.status === "done" && !running ? "approve" : "old");
+    });
     comp?.setRunning(running);
     if (running && lastTurn) {
       const at = Date.parse(lastTurn.started_at || lastTurn.created_at) || Date.now();

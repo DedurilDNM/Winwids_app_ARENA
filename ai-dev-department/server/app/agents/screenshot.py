@@ -221,3 +221,21 @@ async def take(workspace: Path, rel_page: str, out_dir: Path, *, viewports: list
                 await asyncio.wait_for(_capture(base + quote(rel_page), width, height, scale, full_page, out), 90)
                 shots.append(out)
     return shots
+
+
+async def take_url(url: str, out_dir: Path, *, viewports: list[str], full_page: bool) -> list[Path]:
+    """Screenshots of a page of a running preview service (a local address the caller checked)."""
+    import re
+
+    loop_id = id(asyncio.get_running_loop())
+    lock = _LOCK.setdefault(loop_id, asyncio.Semaphore(2))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stem = re.sub(r"[^\w-]+", "-", urlsplit(url).path.strip("/"))[:40].strip("-") or "preview"
+    shots = []
+    async with lock:
+        for name in viewports:
+            width, height, scale = VIEWPORTS[name]
+            out = out_dir / f"{stem}-{name}.png"
+            await asyncio.wait_for(_capture(url, width, height, scale, full_page, out), 90)
+            shots.append(out)
+    return shots

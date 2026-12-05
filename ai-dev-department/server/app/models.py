@@ -298,7 +298,8 @@ class AgentRun(Base):
     tokens_out: Mapped[int] = mapped_column(Integer, default=0)
     project_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
     chat_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
-    mode: Mapped[str | None] = mapped_column(String(16), nullable=True)  # department | single | plan
+    mode: Mapped[str | None] = mapped_column(String(16), nullable=True)  # department | single | plan | super
+    phase: Mapped[str | None] = mapped_column(String(16), nullable=True)  # super: plan | execute
     model: Mapped[str | None] = mapped_column(String(240), nullable=True)  # "provider:model" for the lead; None = auto
     effort: Mapped[str | None] = mapped_column(String(16), nullable=True)  # thinking for this turn (None: the role's)
     base_commit: Mapped[str | None] = mapped_column(String(64), nullable=True)  # workspace before the run

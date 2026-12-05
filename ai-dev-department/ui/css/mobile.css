@@ -62,7 +62,7 @@
   .msg-acts .ib { width: 34px; height: 34px; }
   .msg-text { font-size: 15px; }
   .step-row { height: 32px; }
-  .step-row .tool { width: 60px; }
+  .step-row .tool { min-width: 60px; }
   .step-row .meta { max-width: 34%; overflow: hidden; text-overflow: ellipsis; }
   .agent-head { height: auto; min-height: 40px; flex-wrap: wrap; row-gap: 0; padding: 6px var(--s3) 6px var(--s2); }
   .agent-head .task { order: 5; flex-basis: 100%; padding-left: 22px; font-size: var(--fs-xs); }

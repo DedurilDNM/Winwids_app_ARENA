@@ -7,7 +7,8 @@ import { closeAll, mhead, mi, msearch, openMenu, replace, sep } from "./menu.js"
 import { $, errorText, esc, h, ic, pref, sizeText, toast } from "./ui.js";
 
 export const MODES = [["department", "Отдел", "ведущий раздаёт работу ролям"], ["single", "Один агент", "одна модель делает всё сама"],
-  ["plan", "План", "только план, без изменений в файлах"]];
+  ["plan", "План", "только план, без изменений в файлах"],
+  ["super", "Super agent", "план с критериями → утверждаете → команда сама строит, тестирует и проверяет"]];
 export const EFFORTS = [["auto", "Авто", "как в настройках роли"], ["low", "low", "быстро, для простого"], ["medium", "medium", "обычные задачи"],
   ["high", "high", "сложные задачи"], ["xhigh", "xhigh", "очень сложные"], ["max", "max", "максимум размышлений, медленно"]];
 

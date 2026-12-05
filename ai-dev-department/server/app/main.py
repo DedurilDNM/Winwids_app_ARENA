@@ -34,6 +34,7 @@ from app.api import attention as attention_api
 from app.api import github as github_api
 from app.api import calibrate as calibrate_api
 from app.api import chats as chats_api
+from app.api import previews as previews_api
 from app.engine import proxy as engine_proxy
 from app.api import department as department_api
 from app.api import kaggle as kaggle_api
@@ -286,6 +287,9 @@ async def lifespan(app: FastAPI):
     resume_task = None
     if interrupted:
         resume_task = asyncio.create_task(resume_interrupted_later(interrupted, settings.AUTO_RESUME_DELAY_SECONDS))
+    from app.agents import preview as previews
+
+    previews_task = asyncio.create_task(previews.reap_forever())  # idle live previews stop by themselves
     runs_task = None
     if runs_to_resume:
         runs_task = asyncio.create_task(department.resume_later(runs_to_resume, settings.AUTO_RESUME_DELAY_SECONDS))
@@ -300,6 +304,11 @@ async def lifespan(app: FastAPI):
         checker_task.cancel()
     if radar_task is not None:
         radar_task.cancel()
+    previews_task.cancel()
+    try:
+        await previews.shutdown()
+    except Exception:
+        logger.warning("Preview shutdown failed", exc_info=True)
 
     # Shutdown: stop browsers, Xvfb displays and websockify.
     try:
@@ -347,6 +356,7 @@ app.include_router(radar_api.router)
 app.include_router(search_api.router)
 app.include_router(department_api.router)
 app.include_router(chats_api.router)
+app.include_router(previews_api.router)
 app.include_router(engine_proxy.router)
 app.include_router(ws_api.router)
 

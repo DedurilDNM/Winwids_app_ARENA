@@ -303,6 +303,23 @@ class Settings(BaseSettings):
     # Claude Code compacts the conversation past this many tokens. A model name it does not know
     # (an aggregator's) makes it assume a 1M window and resend up to ~900k tokens with every step.
     ENGINE_AUTOCOMPACT_TOKENS: int = 160000
+    # --- «Super agent» chat mode (app/agents/super_agent.py): the lead plans with acceptance criteria,
+    # the user approves, then executors build the parts in parallel in their own copies of the project,
+    # each part is tested and reviewed (sent back for rework), hard parts are built twice on different
+    # models and a judge picks, the lead merges and reports with a live preview ---
+    SUPER_PARALLEL: int = 3  # executors at the same time (2-4)
+    SUPER_MAX_PARTS: int = 4  # parts in one plan
+    SUPER_REVIEW_ROUNDS: int = 2  # a part sent back for rework at most this often
+    SUPER_CANDIDATES: bool = True  # a «hard» part: two executors on different models + a judge
+    SUPER_MAX_HOURS: float = 10  # the whole execution at most
+    SUPER_STEP_MINUTES: int = 180  # one agent's step (an executor's build) at most
+    SUPER_KEEP_COPIES: bool = False  # keep the executors' copies after the run (debugging)
+    # --- Live previews of services the agents build (app/agents/preview.py) ---
+    PREVIEW_ENABLED: bool = True
+    PREVIEW_IDLE_MINUTES: int = 180  # a preview nobody opened this long is stopped (it starts again on open)
+    PREVIEW_MAX_RUNNING: int = 4  # services at once: the least recently used one stops first
+    PREVIEW_START_SECONDS: int = 120  # how long a service may take to answer after the start
+    PREVIEW_LINK_HOURS: int = 12  # a preview link works this long
     ADAPTER_COPY_READER: bool = True
     ADAPTER_COPY_SELECTOR: str = ""
     # How often the «pulse» of a waiting agent is sent to the app (seconds).

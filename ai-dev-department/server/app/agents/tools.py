@@ -48,6 +48,7 @@ class ToolContext:
     bash_timeout: float = 120.0
     sandbox: str = "auto"  # auto | bwrap | off
     user_id: int | None = None  # whose search keys WebSearch uses
+    chat_id: int | None = None  # the chat whose own folder this is: its preview gets a link in the chat
 
 
 @dataclass
@@ -357,6 +358,8 @@ async def _skill(ctx: ToolContext, a: dict) -> str:
 async def _screenshot(ctx: ToolContext, a: dict) -> str:
     from app.agents import screenshot
 
+    if a.get("url") and not a.get("path"):
+        return await _screenshot_url(ctx, a)
     p = resolve(ctx, a.get("path", ""))
     if p.is_dir():
         p = p / "index.html"
@@ -382,6 +385,32 @@ async def _screenshot(ctx: ToolContext, a: dict) -> str:
                                  "take them again. SendFile a screenshot to show it to the user.", images)
 
 
+async def _screenshot_url(ctx: ToolContext, a: dict) -> str:
+    """A page of a service this project runs as a preview (app/agents/preview.py), nothing else."""
+    from app.agents import preview, screenshot
+
+    url = str(a.get("url") or "")
+    if not preview.serves(ctx.workspace, url):
+        raise ToolError("url: only a page of this project's running preview (http://127.0.0.1:<port>/... as "
+                        "Preview returned it); for a file give path")
+    view = a.get("viewport") or "both"
+    names = ["desktop", "phone"] if view == "both" else [view] if view in screenshot.VIEWPORTS else None
+    if not names:
+        raise ToolError("viewport: desktop, phone or both")
+    try:
+        shots = await screenshot.take_url(url, ctx.workspace / "screenshots", viewports=names,
+                                          full_page=bool(a.get("full_page")))
+    except (screenshot.ScreenshotError, asyncio.TimeoutError) as exc:
+        raise ToolError(f"Screenshot failed: {exc or 'the page did not load in time'}") from None
+    images, lines = [], []
+    for shot, name in zip(shots, names):
+        kind, data64, (w, h) = screenshot.image_block(shot)
+        images.append((kind, data64))
+        lines.append(f"{name}: {_rel(ctx, shot)} ({w}x{h})")
+    return screenshot.ToolOutput("Screenshots of the running preview (attached, look at them):\n" + "\n".join(lines),
+                                 images)
+
+
 _KINDS = {".html": "html", ".htm": "html", ".png": "image", ".jpg": "image", ".jpeg": "image", ".gif": "image",
           ".webp": "image", ".svg": "image", ".pdf": "pdf", ".xlsx": "sheet", ".xlsm": "sheet", ".csv": "sheet",
           ".docx": "document", ".pptx": "slides", ".md": "text", ".txt": "text", ".json": "text"}
@@ -399,6 +428,25 @@ async def _sendfile(ctx: ToolContext, a: dict) -> str:
         await ctx.emit({"type": "attachment", "path": _rel(ctx, p), "kind": kind, "size": size,
                         "caption": str(a.get("caption") or "")[:300]})
     return f"Shown to the user in the chat: {_rel(ctx, p)} ({kind}, {size} bytes)"
+
+
+async def _preview(ctx: ToolContext, a: dict) -> str:
+    from app.agents import preview
+
+    if a.get("stop"):
+        await preview.stop(preview.key_for(ctx.workspace, ctx.chat_id))
+        return "The preview is stopped."
+    try:
+        p = await preview.start(ctx.workspace, str(a.get("command") or ""), cwd=str(a.get("cwd") or "."),
+                                path=str(a.get("path") or "/"), chat_id=ctx.chat_id, user_id=ctx.user_id,
+                                title=str(a.get("title") or "")[:120])
+    except preview.PreviewError as exc:
+        raise ToolError(f"Preview failed: {exc}") from None
+    page = f"{p.local_url}{p.path.lstrip('/')}"
+    if ctx.chat_id and ctx.emit:
+        await ctx.emit({"type": "preview", "title": p.title, "path": p.path, "command": p.command[:300]})
+    return (f"Running: {page} (pid {p.pid}). Check it with Screenshot (url {page}) or curl."
+            + (" The user has a link to open it." if ctx.chat_id else "") + f"\nLast output:\n{p.tail(15)}")
 
 
 async def _task(ctx: ToolContext, a: dict) -> str:
@@ -456,9 +504,17 @@ TOOLS: dict[str, Tool] = {t.name: t for t in (
     Tool("Screenshot", "Open an HTML page of the project in a browser and look at it: returns screenshots "
          "(desktop 1440x900 and phone 390x844) as images you can see, saved in screenshots/. Use it to check "
          "a prototype or a web page you made before you call it done.",
-         _schema({"path": {"type": "string"}, "viewport": {"type": "string", "enum": ["both", "desktop", "phone"]},
+         _schema({"path": {"type": "string"},
+                  "url": {"type": "string", "description": "instead of path: a page of the running preview"},
+                  "viewport": {"type": "string", "enum": ["both", "desktop", "phone"]},
                   "full_page": {"type": "boolean", "description": "the whole page (up to 3 screens), not one screen"}},
-                 ["path"]), _screenshot),
+                 []), _screenshot),
+    Tool("Preview", "Run a service you built (a web app with a backend, an API with pages) on the server so the user "
+         "can open it from the chat and click through it: the shell command starts it in the foreground and listens "
+         "on 127.0.0.1:$PORT. It keeps running after your turn; calling Preview again restarts it. Pages are opened "
+         "under a path prefix: use relative URLs (./api/x, not /api/x). A static page needs no Preview: SendFile it.",
+         _schema({"command": {"type": "string"}, "cwd": {"type": "string"}, "path": {"type": "string"},
+                  "title": {"type": "string"}, "stop": {"type": "boolean"}}, []), _preview),
     Tool("Task", "Give a piece of work to a sub-agent of another role and get its final report. Several Task calls "
          "in one reply run in parallel. Give each a complete, self-contained prompt: it does not see this chat.",
          _schema({"role": {"type": "string"}, "description": {"type": "string"}, "prompt": {"type": "string"}},
