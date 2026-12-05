@@ -5,6 +5,7 @@ GET    /api/chats/artifacts                -> files shown in every chat (newest 
 POST   /api/chats                          {prompt, mode?, model?, effort?, repo?, base_branch?} -> the chat; its first turn starts
 GET    /api/chats/{id}                     -> chat + turns (prompt, status, result, agents, todos, changes)
 POST   /api/chats/{id}/messages            {prompt, mode?, model?} -> a new turn (the department sees the chat)
+POST   /api/chats/{id}/super/approve           {run_id?} -> the approved «Super agent» plan starts (a new turn)
 POST   /api/chats/{id}/stop
 PATCH  /api/chats/{id}                     {title}
 DELETE /api/chats/{id}
@@ -13,6 +14,8 @@ GET    /api/chats/{id}/changes?run=        -> files changed by a turn, or by the
 GET    /api/chats/{id}/diff?path=&run=     -> unified diff of one file
 GET    /api/chats/{id}/files | /file?path= | /archive
 mode: department (the lead hands work to sub-agents) | single (one agent) | plan (no changes)
+      | super (the lead plans with acceptance criteria; once the user approves, a team builds, tests,
+        reviews and merges it on its own and reports with a live preview: app/agents/super_agent.py)
 model: "auto" | "<provider>:<model>" for the lead agent
 """
 
@@ -39,7 +42,7 @@ from app.deps import get_current_user, get_db
 from app.models import AgentRun, AgentRunEvent, Chat, User, utcnow
 
 router = APIRouter(prefix="/api/chats", tags=["chats"])
-MODES = ("department", "single", "plan")
+MODES = ("department", "single", "plan", "super")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
@@ -163,14 +166,37 @@ def _check(body: MessageIn) -> tuple[str, str | None]:
     return mode, model
 
 
-async def _start_turn(db: AsyncSession, user: User, chat: Chat, body: MessageIn) -> AgentRun:
+async def _super_phase(db: AsyncSession, chat: Chat, prompt: str) -> str:
+    """A «Super agent» message: «ок / утверждаю / go» right after a plan approves it; anything else plans
+    (or revises the plan)."""
+    from app.agents import super_agent
+
+    if chat.id and super_agent.is_approval(prompt) and await _pending_plan(db, chat.id) is not None:
+        return "execute"
+    return "plan"
+
+
+async def _pending_plan(db: AsyncSession, chat_id: int) -> AgentRun | None:
+    """The chat's last turn when it is a finished «Super agent» plan waiting for approval."""
+    last = (await db.execute(select(AgentRun).where(AgentRun.chat_id == chat_id)
+                             .order_by(AgentRun.id.desc()).limit(1))).scalar()
+    if last is None or last.mode != "super" or (last.phase or "plan") != "plan" or last.status != "done":
+        return None
+    has = (await db.execute(select(AgentRunEvent.id).where(AgentRunEvent.run_id == last.id,
+                                                           AgentRunEvent.type == "super_plan").limit(1))).first()
+    return last if has else None
+
+
+async def _start_turn(db: AsyncSession, user: User, chat: Chat, body: MessageIn, phase: str | None = None) -> AgentRun:
     mode, model = _check(body)
     effort = (body.effort or "").strip().lower() or None
     if effort == "auto":
         effort = None
+    if mode == "super" and phase is None:
+        phase = await _super_phase(db, chat, body.prompt)
     try:
         run = await department.create_run(db, user.id, body.prompt, chat.title, "Orchestrator", chat=chat,
-                                          mode=mode, model=model, effort=effort)
+                                          mode=mode, model=model, effort=effort, phase=phase if mode == "super" else None)
     except ValueError as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
     chat.updated_at = utcnow()
@@ -251,7 +277,8 @@ async def create_chat(request: Request, user: Annotated[User, Depends(get_curren
 def _turn(run: AgentRun, events: list[AgentRunEvent]) -> dict:
     todos = next((e.data.get("todos") for e in reversed(events) if e.type == "todos" and e.agent_id == "lead"), [])
     return {"id": run.id, "prompt": run.prompt, "status": run.status, "live": department.is_running(run.id),
-            "mode": run.mode or "department", "model": run.model, "result": run.result, "error": run.error,
+            "mode": run.mode or "department", "phase": run.phase, "model": run.model, "result": run.result,
+            "error": run.error,
             "tokens": (run.tokens_in or 0) + (run.tokens_out or 0), "created_at": _iso(run.created_at),
             "started_at": _iso(run.started_at), "finished_at": _iso(run.finished_at),
             "agents": agents_tree(events), "todos": todos or []}
@@ -285,6 +312,27 @@ async def add_message(chat_id: int, request: Request, user: Annotated[User, Depe
         raise HTTPException(status.HTTP_409_CONFLICT, "The department is still working on this chat: wait or stop it")
     body = _with_files(body, _save_uploads(chat.workspace, files))
     run = await _start_turn(db, user, chat, body)
+    return {"run_id": run.id}
+
+
+class ApproveIn(BaseModel):
+    run_id: int | None = None
+    note: str = Field(default="", max_length=4000)  # an extra word for the team, optional
+
+
+@router.post("/{chat_id}/super/approve", status_code=status.HTTP_201_CREATED)
+async def approve_plan(chat_id: int, body: ApproveIn, user: Annotated[User, Depends(get_current_user)],
+                       db: Annotated[AsyncSession, Depends(get_db)]) -> dict:
+    """«Утвердить»: the plan of the chat's last turn goes to the team (a new turn, phase execute)."""
+    chat = await _own(db, user, chat_id)
+    if _chat_status(await _runs(db, chat.id)) == "running":
+        raise HTTPException(status.HTTP_409_CONFLICT, "The department is still working on this chat: wait or stop it")
+    plan_run = await _pending_plan(db, chat.id)
+    if plan_run is None or (body.run_id and body.run_id != plan_run.id):
+        raise HTTPException(status.HTTP_409_CONFLICT, "No plan waits for approval in this chat (send a new message to plan again)")
+    prompt = "Утверждаю план." + (f"\n\n{body.note.strip()}" if body.note.strip() else "")
+    msg = MessageIn(prompt=prompt, mode="super", model=plan_run.model, effort=plan_run.effort)
+    run = await _start_turn(db, user, chat, msg, phase="execute")
     return {"run_id": run.id}
 
 
@@ -402,10 +450,15 @@ async def delete_chat(chat_id: int, user: Annotated[User, Depends(get_current_us
         await db.execute(delete(AgentRunEvent).where(AgentRunEvent.run_id.in_(ids)))
         await db.execute(delete(AgentRun).where(AgentRun.id.in_(ids)))
     ws = chat.workspace
+    from app.agents import preview, sandbox
+
+    await preview.stop(preview.key_for(ws, chat.id))
+    preview.forget(chat.id)
     await db.delete(chat)
     await db.commit()
     if ws:
         shutil.rmtree(ws, ignore_errors=True)
+    shutil.rmtree(sandbox.chat_root(chat_id), ignore_errors=True)
 
 
 @router.get("/{chat_id}/events")

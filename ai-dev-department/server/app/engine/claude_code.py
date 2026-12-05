@@ -59,6 +59,9 @@ APPEND_PROMPT = """You work inside AIDD, a web app: the user writes to you in a 
   image, a report, a screenshot) with the SendFile tool (mcp__aidd__SendFile). A page opens live in the chat.
 - For a web page or prototype: look at it with the Screenshot tool (mcp__aidd__Screenshot) - desktop and phone -
   fix what looks wrong and look again before you call it done.
+- A service (a web app with a backend, an API with pages, a dashboard): start it with mcp__aidd__Preview (a
+  command listening on $PORT, relative URLs in its pages) so the user can open and click it, and look at it
+  with Screenshot (the url Preview returns).
 - Files the user attached are in uploads/.
 - Web search: use mcp__aidd__WebSearch (the user's search services, with failover between them), then
   read the pages you need with WebFetch. Search before you answer about anything current or uncertain
@@ -134,6 +137,7 @@ class _Parse:
     lead_role: str
     lead_model: str
     session_id: str | None = None
+    base: str = "lead"  # the agent id of this process; its own sub-agents are base.1, base.2 ...
     result: str = ""
     error: str | None = None
     tokens: list[int] = field(default_factory=lambda: [0, 0])
@@ -144,10 +148,10 @@ class _Parse:
 
     def agent_of(self, parent: str | None) -> str:
         if not parent:
-            return "lead"
+            return self.base
         if parent not in self.agents:
             self.n += 1
-            self.agents[parent] = f"lead.{self.n}"
+            self.agents[parent] = f"{self.base}.{self.n}"
         return self.agents[parent]
 
     async def feed(self, ev: dict) -> None:
@@ -157,11 +161,11 @@ class _Parse:
                 self.session_id = ev.get("session_id") or self.session_id
             elif sub == "status" and ev.get("status") == "requesting" and not self.waiting:
                 self.waiting = True
-                await self.emit("lead", {"type": "waiting", "role": self.lead_role, "model": self.lead_model})
+                await self.emit(self.base, {"type": "waiting", "role": self.lead_role, "model": self.lead_model})
             elif sub == "task_started" and ev.get("tool_use_id"):
                 agent = self.agent_of(ev["tool_use_id"])
                 kind_ = str(ev.get("subagent_type") or "agent")
-                await self.emit(agent, {"type": "agent_start", "role": ROLE_BY_AGENT.get(kind_, kind_), "parent": "lead",
+                await self.emit(agent, {"type": "agent_start", "role": ROLE_BY_AGENT.get(kind_, kind_), "parent": self.base,
                                         "description": str(ev.get("description") or "")[:200], "model": ""})
             elif sub == "task_notification" and ev.get("tool_use_id"):
                 st = str(ev.get("status") or "completed")
@@ -282,17 +286,29 @@ def _agents(specs: dict[str, AgentSpec], lead_role: str) -> dict:
     return out
 
 
+_ROLE_SKILLS = object()  # run_turn(skills=...) default: the role's own skills
+
+
 async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *, mode: str, chat=None,
-                   history: list[dict] | None = None) -> str:
-    """Run one turn with Claude Code; returns the final text. Raises on failure."""
+                   history: list[dict] | None = None, workspace: Path | None = None, agent_id: str = "lead",
+                   parent: str | None = None, description: str = "Claude Code", session: str | None = None,
+                   skills=_ROLE_SKILLS, disallowed: list[str] | None = None, extra_prompt: str = "",
+                   defer_files: list | None = None, out: dict | None = None,
+                   max_minutes: float | None = None) -> str:
+    """Run one turn with Claude Code; returns the final text. Raises on failure.
+
+    The chat's turn: the defaults. «Super agent» runs more of them in one turn: an executor in its own
+    copy of the project (workspace), shown as its own agent (agent_id, parent), with its own Claude Code
+    conversation (session, continued for rework), only the skills its part needs (skills: names), tools
+    it must not use (disallowed); files it shows wait until its work is merged (defer_files)."""
     binary = find_binary()
     if binary is None:
         raise RuntimeError("Claude Code is not installed on the server")
     s = get_settings()
-    ws = st.workspace
+    ws = workspace or st.workspace
     home = ws / ".home"
     home.mkdir(parents=True, exist_ok=True)
-    roots = _link_skills(home, st.user_id, lead.skills)
+    roots = _link_skills(home, st.user_id, lead.skills if skills is _ROLE_SKILLS else skills)
 
     specs = {r: sp for r, sp in st.specs.items() if anthropic_capable(sp)}
     models = {lead.model: lead.provider}
@@ -314,7 +330,8 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
     for sp in [lead, *specs.values()]:
         chains.setdefault(sp.model, [f for f in sp.fallbacks if f.get("provider") in PROVIDERS and f.get("model")])
     access = proxy.RunAccess(user_id=st.user_id, run_id=st.run_id, models=models, default_provider=lead.provider,
-                             workspace=ws, emit=emit, should_continue=st.alive, fallbacks=chains)
+                             workspace=ws, emit=emit, should_continue=st.alive, fallbacks=chains, agent_id=agent_id,
+                             defer_files=defer_files, chat_id=getattr(chat, "id", None))
     token = proxy.open_access(access)
     base = f"{s.ENGINE_CALLBACK_URL.rstrip('/')}/api/llm-proxy/{token}"
     mcp = {"mcpServers": {"aidd": {"command": sys.executable, "args": ["-I", str(MCP_SERVER)],
@@ -327,11 +344,14 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
             append += "\n\n" + DEPARTMENT_PROMPT.format(names=", ".join(agents))
     if lead.instructions:
         append += "\n\n" + lead.instructions
+    if extra_prompt:
+        append += "\n\n" + extra_prompt
 
-    session = getattr(chat, "engine_session", None) if chat is not None else None
+    explicit = session  # a «Super agent» step names its conversation before the start
+    session = session or (getattr(chat, "engine_session", None) if chat is not None else None)
     resume = bool(session) and any((home / ".claude" / "projects").glob(f"*/{session}.jsonl"))
     if not resume:
-        session = str(uuid.uuid4())
+        session = explicit or str(uuid.uuid4())
         if history:  # the chat started on the built-in engine: bring its earlier turns along
             past = "\n\n".join(f"{'User' if m['role'] == 'user' else 'You'}: {m['content'] if isinstance(m['content'], str) else ''}"
                                for m in history)[-20000:]
@@ -346,10 +366,13 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
         argv += ["--effort", lead.effort]
     if int(s.ENGINE_AUTOCOMPACT_TOKENS or 0) >= 100000:  # the CLI takes 100k at least
         argv += ["--autocompact", str(int(s.ENGINE_AUTOCOMPACT_TOKENS))]
+    blocked = list(disallowed or [])
     if lead.provider != "anthropic":
         # Claude Code's own web search is a server tool run by Anthropic's API: an aggregator cannot run
         # it, so every call would fail; mcp__aidd__WebSearch searches instead (app/websearch)
-        argv += ["--disallowedTools", "WebSearch"]
+        blocked.insert(0, "WebSearch")
+    if blocked:
+        argv += ["--disallowedTools", *blocked]
     if fallbacks:
         argv += ["--fallback-model", ",".join(f["model"] for f in fallbacks[:3])]
     if agents:
@@ -371,9 +394,9 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
     if chat is not None and not resume:
         # kept before the start: if the server dies mid-turn, the continued turn resumes this conversation
         await _save_session(chat.id, session)
-    parse = _Parse(emit, lead_role, lead.model, session_id=session)
-    await emit("lead", {"type": "agent_start", "role": lead_role, "parent": None, "description": "Claude Code",
-                        "provider": lead.provider, "model": lead.model})
+    parse = _Parse(emit, lead_role, lead.model, session_id=session, base=agent_id)
+    await emit(agent_id, {"type": "agent_start", "role": lead_role, "parent": parent, "description": description,
+                          "provider": lead.provider, "model": lead.model})
     proc = await asyncio.create_subprocess_exec(
         *_sandbox(argv, ws, binary, roots), cwd=str(ws), env=env, stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=64 * 1024 * 1024)
@@ -389,7 +412,7 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
                 logger.info("Engine: Claude Code stderr: %s", text[:300])
 
     async def watch():  # the user pressed «stop» or the turn ran too long
-        deadline = time.monotonic() + 60 * float(s.ENGINE_MAX_MINUTES)
+        deadline = time.monotonic() + 60 * float(max_minutes or s.ENGINE_MAX_MINUTES)
         while proc.returncode is None:
             await asyncio.sleep(1.0)
             if not await st.alive() or time.monotonic() > deadline:
@@ -416,14 +439,16 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
         st.counters["tokens_out"] += max(parse.tokens[1], access.tokens[1])
         if chat is not None and parse.session_id:
             await _save_session(chat.id, parse.session_id)
+        if out is not None:
+            out["session"] = parse.session_id
     if not await st.alive():
-        await emit("lead", {"type": "agent_done", "status": "stopped"})
+        await emit(agent_id, {"type": "agent_done", "status": "stopped"})
         raise asyncio.CancelledError("stopped")
     if parse.error or (proc.returncode and not parse.result):
         why = parse.error or b"".join(stderr).decode("utf-8", "replace").strip()[-500:] or f"exit {proc.returncode}"
-        await emit("lead", {"type": "agent_done", "status": "failed", "error": why[:300]})
+        await emit(agent_id, {"type": "agent_done", "status": "failed", "error": why[:300]})
         raise RuntimeError(f"Claude Code: {why}")
-    await emit("lead", {"type": "agent_done", "status": "done", "summary": parse.result[:2000]})
+    await emit(agent_id, {"type": "agent_done", "status": "done", "summary": parse.result[:2000]})
     return parse.result
 
 

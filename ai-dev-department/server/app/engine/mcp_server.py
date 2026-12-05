@@ -6,6 +6,8 @@
               back to the model.
 - WebSearch:  search the web with the user's search services (Tavily, Exa, Brave …) and
               failover between them; DuckDuckGo when none answers (app/websearch).
+- Preview:    run a service the agent built (a command listening on $PORT) so the user can open
+              and click it from the chat; Screenshot can look at it (app/agents/preview.py).
 
 It runs inside the sandbox next to Claude Code (python3 -I, the standard library only) and
 does the work through the server: POST AIDD_URL/<token>/aidd/<tool>. Protocol: MCP over
@@ -32,12 +34,13 @@ TOOLS = [
     {"name": "Screenshot",
      "description": "Open an HTML page of the project in a browser and look at it: returns screenshots (desktop "
                     "1440x900 and phone 390x844) as images you can see; they are also saved in screenshots/. Use it "
-                    "to check a prototype or a web page you made, fix what looks wrong, and look again.",
+                    "to check a prototype or a web page you made, fix what looks wrong, and look again. For a "
+                    "running service give url (the address Preview returned) instead of path.",
      "inputSchema": {"type": "object", "properties": {
          "path": {"type": "string", "description": "an .html file of the project, e.g. prototype/index.html"},
+         "url": {"type": "string", "description": "a page of the running preview: http://127.0.0.1:<port>/..."},
          "viewport": {"type": "string", "enum": ["both", "desktop", "phone"]},
-         "full_page": {"type": "boolean", "description": "the whole page (up to 3 screens), not one screen"}},
-         "required": ["path"]}},
+         "full_page": {"type": "boolean", "description": "the whole page (up to 3 screens), not one screen"}}}},
     {"name": "WebSearch",
      "description": "Search the web. Returns titles, URLs, dates and snippets of the top results; then read the "
                     "pages you need with WebFetch. Use it for anything current or that you are not sure of: news, "
@@ -49,6 +52,21 @@ TOOLS = [
          "recency": {"type": "string", "enum": ["day", "week", "month", "year"],
                      "description": "only pages from the last day / week / month / year"}},
          "required": ["query"]}},
+    {"name": "Preview",
+     "description": "Run a service you built (web app with a backend, API with a page, dashboard) on the server so "
+                    "the user can open it from the chat and click through it. Give the shell command that starts it "
+                    "in the foreground and listens on 127.0.0.1:$PORT (e.g. «python3 app.py», «uvicorn main:app "
+                    "--host 127.0.0.1 --port $PORT», «npx vite preview --host 127.0.0.1 --port $PORT»). It "
+                    "keeps running after your turn; calling Preview again restarts it. The user opens it under a "
+                    "path prefix: use relative URLs in pages and fetch calls (./api/items, not /api/items). A "
+                    "static site needs no Preview: SendFile its index.html. Returns the local address and the "
+                    "service's first output.",
+     "inputSchema": {"type": "object", "properties": {
+         "command": {"type": "string", "description": "shell command, foreground, listening on $PORT"},
+         "cwd": {"type": "string", "description": "folder of the project to run it in (default: the root)"},
+         "path": {"type": "string", "description": "the page to open first, default /"},
+         "title": {"type": "string", "description": "a short name for the user"},
+         "stop": {"type": "boolean", "description": "stop the running preview instead"}}}},
 ]
 
 
@@ -69,7 +87,7 @@ def handle(msg):
     if method == "tools/call":
         params = msg.get("params") or {}
         name, args = params.get("name"), params.get("arguments") or {}
-        if name not in ("SendFile", "Screenshot", "WebSearch"):
+        if name not in ("SendFile", "Screenshot", "WebSearch", "Preview"):
             return {"content": [{"type": "text", "text": f"unknown tool {name}"}], "isError": True}
         try:
             out = call_server(name, args)

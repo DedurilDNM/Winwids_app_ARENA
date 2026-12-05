@@ -30,8 +30,23 @@
 показывают шаги прямо в чате. Тёмный интерфейс в стиле приложения Claude и opencode.
 
 ### Главные возможности
-- **Чаты**: режимы «Отдел» (ведущий + суб-агенты по ролям), «Один агент», «План». Продолжение разговора
-  в том же чате. Вложения файлов (`uploads/`). Черновик сообщения сохраняется.
+- **Чаты**: режимы «Отдел» (ведущий + суб-агенты по ролям), «Один агент», «План», «Super agent».
+  Продолжение разговора в том же чате. Вложения файлов (`uploads/`). Черновик сообщения сохраняется.
+- **Super agent** (для больших многочасовых задач): ведущий пишет план — части с критериями приёмки,
+  зависимостями и скиллами (из библиотеки, только нужные части; новый скилл — только пунктом плана) →
+  пользователь жмёт «Утвердить и запустить» (или пишет «ок»; любое другое сообщение — правка плана) →
+  исполнители параллельно (`SUPER_PARALLEL`) в изолированных копиях папки чата (`data/workspaces/chat-N.super/`)
+  → у каждой части обязательные тесты + ревьюер (только чтение) и доработка (`SUPER_REVIEW_ROUNDS`) →
+  сложные части строят 2 модели, судья выбирает (`SUPER_CANDIDATES`) → слияние (git apply --3way, конфликты
+  разрешает Интегратор) → финальная проверка всех критериев и исправления → короткий отчёт и, если это
+  сервис/прототип, ссылка «пощупать». Переживает перезапуск (состояние `data/super/run-N.json`).
+  Код: `server/app/agents/super_agent.py`, `sandbox.py` (копии; интерфейс Sandbox для будущих VM-песочниц).
+- **Превью** (инструмент Preview): агент запускает сервис в песочнице (`$PORT`, 127.0.0.1), в чате карточка
+  «Открыть / Показать здесь». Ссылка подписана (HMAC, `PREVIEW_LINK_HOURS`), прокси
+  `/api/chats/{id}/app/...` отдаёт страницу с CSP sandbox (без доступа к токенам AIDD), переписывает
+  абсолютные пути, shim для fetch/XHR/localStorage/cookie. Простаивающие останавливаются
+  (`PREVIEW_IDLE_MINUTES`), после перезапуска сервиса поднимаются по первой ссылке. Код:
+  `server/app/agents/preview.py`, `server/app/api/previews.py`.
 - **Выбор модели** в чате (меню с поиском, группы по агрегаторам) и **«Мышление»** на сообщение:
   Авто / low / medium / high / xhigh / max.
 - **Файлы в чате**: агент шлёт файлы (SendFile) — HTML-прототип открывается живым (в песочнице),
@@ -108,7 +123,9 @@ ai-dev-department/
     app/config.py         настройки (.env): ENGINE*, AGENT_*, KEYPOOL_*, BROWSER_ENABLED, GITHUB_GIT_URL…
     app/models.py         User(engine), ApiKey, AgentRole(tools_seen), AgentRun(mode, model, effort), Chat(repo, branch, pr_url, engine_session)…
     app/api/              keys.py (котёл, /models/all), department.py (роли, скиллы, /api/engine), chats.py, github.py…
-    app/agents/           keypool, llm, providers, runtime, department, tools, skills(+skills_builtin), screenshot, snapshots, repo, model_picker
+    app/agents/           keypool, llm, providers, runtime, department, tools, skills(+skills_builtin), screenshot, snapshots, repo, model_picker,
+                          super_agent (режим Super agent), sandbox (изолированные копии), preview (запуск сервисов)
+    app/api/previews.py   подписанные ссылки и прокси превью
     app/engine/           claude_code, proxy, translate, mcp_server
     tests/                pytest (~265 тестов; test_engine, test_translate, test_screenshots, test_chats…)
   ui/                     ОСНОВНОЙ клиент на /app/ — дизайн «AIDD Desktop» (прототип дизайнера, маскот Сова),
@@ -167,6 +184,8 @@ FRESH=1 ENGINE=claude_code web/tests/e2e-server.sh && ... node web/tests/e2e-eng
 - AnyModel медленный (первый байт 6–45 с на шаг, «hi» однажды 7 минут), без кэша → долго и дорого.
   Решение — быстрый агрегатор для ведущей модели или официальный ключ Anthropic.
 - Бесплатные модели (FreeLLMAPI, Groq, Gemini Flash) слабее Claude: для лёгких ролей, не для ведущего.
-- Веб-поиск через агрегаторы недоступен (модель ищет через WebFetch по поисковой странице).
+- Встроенный WebSearch Claude Code с агрегаторами недоступен — агенты ищут через свой `mcp__aidd__WebSearch`
+  (Настройки → «Веб-поиск»). Проверка с сервера тем же путём, что у агентов:
+  `cd server && sudo -u "$(stat -c %U data)" .venv/bin/python -m app.websearch "запрос"`.
 - Возможные следующие шаги: убрать из интерфейса пункты браузерной части; бесплатные модели для
   служебных запросов; скриншоты реальных сайтов только через фильтрующий прокси.
