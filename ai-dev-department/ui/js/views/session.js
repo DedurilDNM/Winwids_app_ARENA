@@ -201,6 +201,10 @@ class Turn {
     if (e.type === "super_team") { this.board = new Board(this, d); return; }
     if (e.type === "super_part" || e.type === "super_judge" || e.type === "super_phase") {
       if (!this.board) this.board = new Board(this, {});
+      if (e.type === "super_phase" && d.phase === "continue") {
+        this.note(d.done?.length ? t("Продолжаю остановленную работу: готовые части ({p}) не пересобираются, доделываю {q}", { p: d.done.join(", "), q: (d.redo || []).join(", ") || t("проверку") })
+          : t("Продолжаю остановленную работу с места остановки"), "refresh-cw");
+      }
       const text = this.board.apply(e.type, d);
       if (live && text) this.sv.setLive({ state: "typing", text: `Super agent: ${text}` });
       return;
@@ -232,6 +236,20 @@ class Turn {
       b.disabled = true;
       try { await api.approvePlan(this.sv.chatId, this.id); await this.sv.afterSend(); } catch (err) { b.disabled = false; toast(errorText(err), { error: true }); }
     });
+  }
+
+  // «Продолжить»: on the team turn that stopped (failed, stopped, parts left), while nothing runs
+  setContinue(on) {
+    if (!on) { this.contEl?.remove(); this.contEl = null; return; }
+    if (!this.contEl) {
+      this.contEl = h(`<div class="sp-acts sp-continue" data-testid="super-continue"><button type="button" class="btn btn--primary" data-continue>${ic("play")}${esc(t("Продолжить с места остановки"))}</button><span class="muted">${esc(t("Готовые части сохранятся, команда доделает остальное. Можно и написать «продолжай»"))}</span></div>`);
+      const b = $("[data-continue]", this.contEl);
+      b.addEventListener("click", async () => {
+        b.disabled = true;
+        try { await api.continueSuper(this.sv.chatId); await this.sv.afterSend(); } catch (err) { b.disabled = false; toast(errorText(err), { error: true }); }
+      });
+    }
+    this.el.appendChild(this.contEl); // the last thing of the turn
   }
 
   async finish(data) {
@@ -275,7 +293,7 @@ const PART_STATUS = {
   rework: (d) => t("доработка {n}", { n: d.round || 1 }),
   judging: () => t("судья сравнивает варианты"),
   merging: (d) => t("слияние: конфликты в {n} файл.", { n: (d.conflicts || []).length }),
-  merged: (d) => (d.verdict === "pass" ? t("готово") : t("готово, есть замечания")),
+  merged: (d) => (d.carried ? t("готово раньше") : d.verdict === "pass" ? t("готово") : t("готово, есть замечания")),
   failed: (d) => t("не получилось: {e}", { e: d.error || "" }),
 };
 const PART_ICON = { merged: "circle-check", failed: "circle-x" };
@@ -285,6 +303,7 @@ const PHASE_TEXT = {
   final_review: (d) => (d.round > 1 ? t("Финальная проверка · {n}", { n: d.round }) : t("Финальная проверка")),
   sync: () => t("Переношу результат в папку проекта"),
   finish: () => t("Ведущий запускает превью и пишет отчёт"),
+  continue: (d) => t("Продолжаю с места остановки"),
 };
 
 function planCard(plan, turn) {
@@ -360,7 +379,7 @@ class Board {
 }
 
 function reportCard(d) {
-  const ok = d.verdict === "pass";
+  const ok = d.verdict === "pass" && !(d.parts || []).some((p) => p.status !== "merged"); // a part left out is not «всё принято»
   const rows = d.criteria || [];
   const done = rows.filter((r) => r.ok).length;
   const card = h(`<section class="card sp-report" data-testid="super-report"><div class="card-head">${ic("badge-check")}<span class="ttl">${esc(t("Итог проверки"))}</span><span class="sp-verdict" data-v="${ok ? "pass" : "rework"}">${esc(ok ? t("всё принято") : t("есть замечания"))} · ${esc(t("{a} из {b}", { a: done, b: rows.length }))}</span></div>
@@ -649,6 +668,7 @@ export async function renderChat(view, ctx, chatId) {
     }
     const was = running;
     running = chat.status === "running";
+    chat.turns.forEach((td) => turns.get(td.id)?.setContinue(!running && chat.super_continue === td.id));
     chat.turns.forEach((td, i) => {
       const next = chat.turns[i + 1];
       const plan = td.mode === "super" && (td.phase || "plan") === "plan";

@@ -17,6 +17,10 @@ Turn 2, phase «execute» (after «Утвердить»), with no questions to t
    writes a short report.
 The state is kept in DATA_DIR/super/run-<id>.json: after a server restart the turn goes on where it
 stopped (merged parts are not built again, an executor continues its own conversation).
+
+Phase «continue» («продолжай» / «Продолжить» after a turn that failed, was stopped or left parts unbuilt):
+a new turn takes over that turn's state and copies and goes on from where it stopped - merged parts stay,
+failed or unfinished parts are built again (in their own copy when it is still there), nothing is replanned.
 """
 
 from __future__ import annotations
@@ -45,6 +49,8 @@ NATIVE_BUILD = ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "WebSearch", "W
                 "SendFile", "Screenshot", "Preview"]
 APPROVE_WORDS = re.compile(r"^\s*(ок|окей|ok|okay|да|го|go|поехали|запускай|запускаем|утверждаю|утвердить|"
                            r"approve|approved|согласен|делай|старт|start|lgtm)[\s.!👍✅]*$", re.I)
+CONTINUE_WORDS = re.compile(r"^\s*(продолж\w*|дальше|давай дальше|давай|ещё раз|еще раз|повтори\w*|попробуй ещё|"
+                            r"попробуй еще|доделай|доделывай|continue|resume|go on|carry on|retry|keep going)\b", re.I)
 PREVIEW_KINDS = ("service", "static", "none")
 
 
@@ -236,6 +242,12 @@ def is_approval(text: str) -> bool:
     return bool(APPROVE_WORDS.match((text or "").strip()[:40]))
 
 
+def is_continue(text: str) -> bool:
+    """«продолжай», «давай дальше», «continue» (a short message), or a plain «ок» / «go»."""
+    text = (text or "").strip()
+    return is_approval(text) or (len(text) <= 80 and bool(CONTINUE_WORDS.match(text)))
+
+
 def plan_text(plan: dict) -> str:
     """The plan as text for the prompts of the team."""
     lines = [f"Goal: {plan['goal']}" if plan.get("goal") else "", f"Stack: {plan['stack']}" if plan.get("stack") else ""]
@@ -266,9 +278,21 @@ class Team:
         return {"lead": name(self.lead), "builder": name(self.builder), "alt": name(self.alt)}
 
 
-def pick_team(specs: dict[str, AgentSpec], lead: AgentSpec) -> Team:
+MIN_REQUEST_CAP = 32_000  # a team step is a big request: providers capped below it (Groq free tier) are not picked
+
+
+def small_cap(provider: str) -> bool:
+    from app.engine import proxy
+
+    cap = proxy.token_cap(provider)
+    return cap is not None and cap < MIN_REQUEST_CAP
+
+
+def pick_team(specs: dict[str, AgentSpec], lead: AgentSpec, usable=None) -> Team:
     """The strongest model leads and builds (quality first); the second candidate of a hard part runs on
-    the strongest other model the user set up for a role (its own vendor's view of the task)."""
+    the strongest other model the user set up for a role (its own vendor's view of the task) - one whose
+    provider takes a team-sized request (not Groq's free tier) and, when `usable(provider, model)` says so,
+    has a key that is not in limit."""
     from app.agents import model_picker
 
     builder = dataclasses.replace(lead, role="Coder", fallbacks=list(lead.fallbacks))
@@ -283,12 +307,31 @@ def pick_team(specs: dict[str, AgentSpec], lead: AgentSpec) -> Team:
             if key in seen or not key[1] or key[0] not in PROVIDERS:
                 continue
             seen.add(key)
+            if small_cap(key[0]) or (usable is not None and not usable(*key)):
+                continue
             options.append((model_picker.score(key[1]) or 0, key, sp))
     alt = None
     if options:
         _, (provider, model), base = max(options, key=lambda x: x[0])
         alt = dataclasses.replace(builder, provider=provider, model=model, fallbacks=[])
     return Team(lead=lead, builder=builder, alt=alt)
+
+
+async def make_team(st, lead: AgentSpec) -> Team:
+    """pick_team with the keys as they are now: a model whose provider has every key in limit (or
+    rejected) is not taken for the second candidate."""
+    from app.agents.keypool import key_pool
+
+    free: dict[tuple, bool] = {}
+    for sp in st.specs.values():
+        for opt in [{"provider": sp.provider, "model": sp.model}] + list(sp.fallbacks or []):
+            key = (opt.get("provider"), opt.get("model"))
+            if key[0] in PROVIDERS and key[1] and key not in free:
+                try:
+                    free[key] = await key_pool.has_available(st.user_id, key[0], key[1])
+                except Exception:  # noqa: BLE001 - unknown: let the proxy decide later
+                    free[key] = True
+    return pick_team(st.specs, lead, usable=lambda provider, model: free.get((provider, model), True))
 
 
 # ------------------------------------------------------------------ state kept across restarts
@@ -310,6 +353,83 @@ def save_state(run_id: int, state: dict) -> None:
     tmp = f.with_suffix(".tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False))
     tmp.replace(f)
+
+
+def unfinished_parts(state: dict) -> list[str]:
+    plan = state.get("plan") or {}
+    parts = state.get("parts") or {}
+    return [p["id"] for p in plan.get("parts") or [] if (parts.get(p["id"]) or {}).get("status") != "merged"]
+
+
+def can_continue(status: str, state: dict) -> bool:
+    """A team turn the user can tell to go on: it failed or was stopped, or it ended with parts not built."""
+    if status in ("failed", "stopped"):
+        return True
+    return status == "done" and bool(state.get("plan")) and bool(unfinished_parts(state))
+
+
+async def continuable(db, chat_id: int | None, before: int | None = None):
+    """The chat's last team turn (phase execute / continue), when it can go on; plans in between do not
+    matter («продолжай» after a new plan still means the stopped work). None otherwise."""
+    from sqlalchemy import select
+
+    from app.models import AgentRun
+
+    if not chat_id:
+        return None
+    q = select(AgentRun).where(AgentRun.chat_id == chat_id, AgentRun.mode == "super",
+                               AgentRun.phase.in_(("execute", "continue")))
+    if before is not None:
+        q = q.where(AgentRun.id < before)
+    run = (await db.execute(q.order_by(AgentRun.id.desc()).limit(1))).scalar()
+    if run is None or run.status not in ("failed", "stopped", "done"):
+        return None
+    return run if can_continue(run.status, load_state(run.id)) else None
+
+
+def continue_state(prev_id: int, chat_id: int | None) -> dict:
+    """The state of a stopped team turn, made ready for the turn that goes on with it: merged parts stay,
+    the others are built again (an executor whose copy is still there continues in it), the final
+    review, sync and report run again when anything is rebuilt. The copies stay where they are."""
+    state = load_state(prev_id)
+    if not state.get("plan"):
+        return {}
+    root_run = int(state.get("root_run") or prev_id)
+    root = sbx.runs_root(chat_id, root_run)
+    main_alive = (root / "main" / ".git" / "HEAD").exists()
+    parts = state.setdefault("parts", {})
+    ids = [p["id"] for p in state["plan"]["parts"]]
+    redo = [pid for pid in ids if (parts.get(pid) or {}).get("status") != "merged"]
+    if not main_alive:  # the main copy is gone (the turn had finished, or the copies were cleaned up)
+        for k in [k for k in state if k == "base" or re.fullmatch(r"wave\d+", k)]:
+            state.pop(k)
+        if not state.get("synced"):  # merged work lived only in that copy: build it again
+            redo = ids
+    cands = state.setdefault("cands", {})
+    sessions = state.setdefault("sessions", {})
+    judged = state.setdefault("judged", {})
+    for pid in redo:
+        parts.pop(pid, None)
+        if pid in judged and not (root / f"part-{pid}{judged[pid]}" / ".git" / "HEAD").exists():
+            judged.pop(pid)
+        for n in (1, 2):
+            key = f"{pid}{n}"
+            # a new conversation: the old one may have been cut mid-write (a full disk); the copy keeps the work
+            sessions.pop(f"x{key}", None)
+            if key in cands and not (root / f"part-{key}" / ".git" / "HEAD").exists():
+                cands.pop(key)  # its copy is gone: a fresh start, not «continue where you stopped»
+    sessions.pop("fix", None)
+    if redo:
+        for k in ("final", "reported"):
+            state.pop(k, None)
+        if state.pop("synced", None) is not None or state.get("shown"):
+            state.pop("shown", None)
+            state["merged_files"] = []  # shown in the chat already
+            state.pop("files", None)
+    for k in ("carried", "over_time"):
+        state.pop(k, None)
+    state.update(root_run=root_run, continued_from=int(prev_id), started=time.time())  # a fresh time limit
+    return state
 
 
 # ------------------------------------------------------------------ running one agent
@@ -631,6 +751,8 @@ async def build_candidate(ctx: Ctx, plan: dict, part: dict, cand: int, spec: Age
     start_round = int(info.get("round") or 0)
     report = info.get("report") or ""
     review = info.get("review") or {}
+    if info.get("built") and review.get("verdict") == "pass" and not info.get("take"):
+        start_round = rounds + 1  # accepted before a restart or a stop: nothing to build or review again
     for rnd in range(start_round, rounds + 1):
         if rnd == 0 and not info.get("built"):
             prompt = executor_prompt(plan, part, request, cand, alt_approach)
@@ -703,7 +825,13 @@ async def build_part(ctx: Ctx, plan: dict, pid: str, src: Path, base_dir: Path, 
     rounds = int(_s("SUPER_REVIEW_ROUNDS", 2))
     team = ctx.team
     try:
-        if part["hard"] and _s("SUPER_CANDIDATES", True):
+        won = (ctx.state.get("judged") or {}).get(pid)
+        if part["hard"] and _s("SUPER_CANDIDATES", True) and won in (1, 2) and \
+                (ctx.state.get("cands", {}).get(f"{pid}{won}") or {}).get("built"):
+            # judged before a restart or a stop: the winner goes on, the other variant is not built again
+            spec = team.builder if won == 1 else (team.alt or team.builder)
+            chosen = await build_candidate(ctx, plan, part, won, spec, src, base_dir, request, rounds, alt_approach=True)
+        elif part["hard"] and _s("SUPER_CANDIDATES", True):
             alt = team.alt or team.builder
             a, b = await asyncio.gather(
                 build_candidate(ctx, plan, part, 1, team.builder, src, base_dir, request, 0),
@@ -720,6 +848,8 @@ async def build_part(ctx: Ctx, plan: dict, pid: str, src: Path, base_dir: Path, 
             else:
                 chosen, take = good[0], ""
             pid_key = f"{pid}{chosen['cand']}"
+            ctx.state.setdefault("judged", {})[pid] = chosen["cand"]
+            ctx.save()
             if take:
                 ctx.state["cands"][pid_key]["take"] = take
             if chosen["review"]["verdict"] != "pass" or take:
@@ -764,24 +894,39 @@ async def merge_part(ctx: Ctx, plan: dict, pid: str, built: dict, main: sbx.Loca
 
 
 async def execute(st, role: str, lead: AgentSpec, request: str, *, chat, use_cc: bool, plan: dict,
-                  history: list[dict] | None, resume: bool) -> str:
-    """Build the approved plan to the end; returns the short report."""
+                  history: list[dict] | None, resume: bool, continue_from: int | None = None) -> str:
+    """Build the approved plan to the end; returns the short report. continue_from: the stopped team turn
+    this one goes on with (its state and copies)."""
     s = get_settings()
     state = load_state(st.run_id) if resume else {}
+    if not state and continue_from:
+        state = continue_state(continue_from, getattr(chat, "id", None))
     state.setdefault("plan", plan)
+    state.setdefault("root_run", st.run_id)
     plan = state["plan"]
-    team = pick_team(st.specs, lead)
+    team = await make_team(st, lead)
     parallel = max(1, min(4, int(s.SUPER_PARALLEL)))
     started = state.setdefault("started", time.time())  # the time limit counts from the first start
     ctx = Ctx(st=st, chat=chat, team=team, use_cc=use_cc, state=state, run_id=st.run_id,
               sem=asyncio.Semaphore(parallel),
-              deadline=time.monotonic() + 3600 * float(s.SUPER_MAX_HOURS) - (time.time() - started))
+              deadline=time.monotonic() + 3600 * float(s.SUPER_MAX_HOURS) - (time.time() - started),
+              files=state.setdefault("merged_files", []))
     ctx.save()
     chat_ws = Path(st.workspace)
-    root = sbx.runs_root(getattr(chat, "id", None), st.run_id)
+    root = sbx.runs_root(getattr(chat, "id", None), int(state["root_run"]))
+    continued = state.get("continued_from")
     await ctx.event({"type": "super_team", **team.public(), "parallel": parallel, "waves": plan["waves"],
                      "parts": [{"id": p["id"], "title": p["title"], "hard": p["hard"]} for p in plan["parts"]],
-                     "title": plan["title"], "resumed": bool(resume and state.get("parts"))})
+                     "title": plan["title"], "resumed": bool((resume or continued) and state.get("parts"))})
+    if continued and not state.get("carried"):  # what the stopped turn finished, on this turn's board
+        done = [p["id"] for p in plan["parts"] if (state.get("parts", {}).get(p["id"]) or {}).get("status") == "merged"]
+        await ctx.event({"type": "super_phase", "phase": "continue", "done": done, "redo": unfinished_parts(state)})
+        for pid in done:
+            p = state["parts"][pid]
+            await ctx.event({"type": "super_part", "part": pid, "status": "merged", "verdict": p.get("review"),
+                             "model": p.get("model"), "carried": True})
+        state["carried"] = True
+        ctx.save()
     main = await sbx.lease("main", root / "main", chat_ws)
     state.setdefault("base", main.base)
     ctx.save()
@@ -815,7 +960,7 @@ async def execute(st, role: str, lead: AgentSpec, request: str, *, chat, use_cc:
             results[pid] = b
             if await merge_part(ctx, plan, pid, b, main):
                 ctx.files += b["files"]
-                state["parts"][pid].update(review=b["review"]["verdict"], rounds=b["rounds"], model=b["model"],
+                state.setdefault("parts", {}).setdefault(pid, {}).update(review=b["review"]["verdict"], rounds=b["rounds"], model=b["model"],
                                            report=b["report"][-3000:], stat=b["stat"][-800:])
                 await _part_event(ctx, pid, "merged", verdict=b["review"]["verdict"], model=b["model"])
             await b["box"].release()
@@ -907,8 +1052,17 @@ async def execute(st, role: str, lead: AgentSpec, request: str, *, chat, use_cc:
 # ------------------------------------------------------------------ entry from the department
 
 async def run(st, role: str, lead: AgentSpec, prompt: str, *, phase: str, chat, use_cc: bool,
-              history: list[dict] | None, resume: bool, plan: dict | None) -> str:
-    """phase «plan»: plan (or revise the last plan when there is one); «execute»: carry out the plan."""
+              history: list[dict] | None, resume: bool, plan: dict | None, continue_from: int | None = None) -> str:
+    """phase «plan»: plan (or revise the last plan when there is one); «execute»: carry out the plan;
+    «continue»: go on with the stopped team turn continue_from (its plan, its finished parts)."""
+    if phase == "continue":
+        if not continue_from:
+            raise PlanError("there is no stopped «Super agent» work to continue in this chat: describe the task first")
+        plan = load_state(continue_from).get("plan") or plan
+        if not plan:
+            raise PlanError("the stopped turn left no plan to go on with: describe the task again")
+        return await execute(st, role, lead, plan.get("request") or prompt, chat=chat, use_cc=use_cc, plan=plan,
+                             history=history, resume=resume, continue_from=continue_from)
     if phase == "execute":
         if not plan:
             raise PlanError("there is no plan to carry out: describe the task in «Super agent» mode first")

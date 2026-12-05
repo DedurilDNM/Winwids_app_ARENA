@@ -362,8 +362,14 @@ async def execute(run_id: int, resume: bool = False) -> None:
 
             use_cc = await claude_code.should_use(await _user_engine(user_id), spec)
             chat = await _get_chat(chat_id) if chat_id else None
+            continue_from = None
+            if phase == "continue":  # «продолжай» after a stopped team turn: go on with its state and copies
+                async with SessionLocal() as db:
+                    prev = await super_agent.continuable(db, chat_id, before=run_id)
+                continue_from = prev.id if prev is not None else None
             text = await super_agent.run(st, role, spec, prompt, phase=phase or "plan", chat=chat, use_cc=use_cc,
-                                         history=history, resume=resume, plan=await last_plan(chat_id, run_id))
+                                         history=history, resume=resume, plan=await last_plan(chat_id, run_id),
+                                         continue_from=continue_from)
         elif await claude_code.should_use(await _user_engine(user_id), spec):
             chat = await _get_chat(chat_id) if chat_id else None
             text = await claude_code.run_turn(st, role, spec, ask, mode=mode, chat=chat, history=history)

@@ -249,3 +249,4 @@ a.btn:hover { text-decoration: none; }
 
 .sp-issues.fixed { opacity: .5; }
 .sp-issues.fixed li { text-decoration: line-through; }
+.sp-continue { border: 1px solid var(--border); border-radius: var(--r-md, 10px); margin-top: var(--s2); }
