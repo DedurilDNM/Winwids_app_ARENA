@@ -213,6 +213,7 @@ class Turn {
     if (e.type === "preview") { this.put(previewCard(this.sv.chatId, d)); return; }
     if (e.type === "key_rotation") { this.note(t("Ключ ••••{a} упёрся в лимит — запросы перешли на ••••{b}", { a: d.from_tail, b: d.to_tail }), "key-round"); return; }
     if (e.type === "model_switch") { this.note(t("Модель {a} недоступна ({why}) — работаю на {b}", { a: d.from, why: d.reason, b: d.to }), "refresh-cw"); return; }
+    if (e.type === "super_retry") { this.note(t("Шаг «{s}» прервал сбой API модели — повторю через {n} с", { s: d.description || d.agent, n: d.in }), "refresh-cw"); return; }
     if (e.type === "resumed") { this.note(t("Сервер перезапускался — продолжаю с места остановки"), "refresh-cw"); return; }
     if (e.type === "keys_waiting") { this.note(t("Все ключи {p} заняты или в лимите — жду свободный", { p: d.provider }), "clock"); return; }
     if (e.type === "auto_models") {

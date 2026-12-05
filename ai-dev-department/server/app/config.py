@@ -313,6 +313,8 @@ class Settings(BaseSettings):
     SUPER_CANDIDATES: bool = True  # a «hard» part: two executors on different models + a judge
     SUPER_MAX_HOURS: float = 10  # the whole execution at most
     SUPER_STEP_MINUTES: int = 180  # one agent's step (an executor's build) at most
+    SUPER_STEP_RETRIES: int = 2  # a step the model API cut off (blocked, down, limited) runs again this often
+    SUPER_STEP_RETRY_SECONDS: float = 120  # ... after this pause (x2 the second time)
     SUPER_KEEP_COPIES: bool = False  # keep the executors' copies after the run (debugging)
     DISK_MIN_FREE_GB: float = 1.5  # an agent turn/step does not start with less free space on the data disk (0 = off)
     # one download cache for every chat (DATA_DIR/cache: Playwright browsers, pip, npm, uv) instead of a copy

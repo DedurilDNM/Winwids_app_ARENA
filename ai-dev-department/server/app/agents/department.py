@@ -190,7 +190,10 @@ async def _run_node(st: RunState, role: str, prompt: str, agent_id: str, parent:
                                                wait_limit=float(_s("AGENT_FALLBACK_AFTER_SECONDS", 60)) if more else None)
             except LLMError as exc:
                 gone = exc.outcome == "request" and (exc.status in (404,) or "No usable" in str(exc))
-                if more and (exc.outcome == "rate_limited" or gone):
+                # the provider turned the request down (Arena 403/402/422, a web page instead of the API) or
+                # stayed down through the key pool's retries (a firewall's block, 5xx): the next model may work
+                refused = exc.outcome == "request" and (exc.status in (402, 403, 422) or bool(exc.page))
+                if more and (exc.outcome in ("rate_limited", "transient") or gone or refused):
                     last_error = exc
                     await emit({"type": "model_switch", "from": f"{option['provider']}:{option['model']}",
                                 "to": f"{options[i + 1]['provider']}:{options[i + 1]['model']}",

@@ -639,3 +639,78 @@ def test_a_restarted_execution_does_not_build_merged_parts_again(api):
     assert chat["turns"][1]["status"] == "done"
     assert len([c for c in Fake.calls if c["kind"].startswith("EXECUTOR")]) == built  # nothing was built again
     assert [c["kind"] for c in Fake.calls][-1] == "FINISH"  # only the report is written again
+
+
+# ------------------------------------------------------------------ a step the model API cut off (2026-12-05)
+
+class _St:
+    def __init__(self):
+        self.events, self.stopped = [], False
+
+    async def alive(self):
+        return not self.stopped
+
+    async def event(self, agent_id, data):
+        self.events.append(data)
+
+
+def _ctx(tmp_path):
+    import asyncio as aio
+
+    return super_agent.Ctx(st=_St(), chat=None, team=None, use_cc=True, state={}, run_id=1, sem=aio.Semaphore(1),
+                           deadline=time.monotonic() + 3600)
+
+
+def test_a_step_cut_off_by_the_model_api_runs_again(tmp_path, monkeypatch):
+    import asyncio as aio
+
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "SUPER_STEP_RETRY_SECONDS", 0.01)
+    prompts = []
+
+    async def once(ctx, **kw):
+        prompts.append(kw["prompt"])
+        if len(prompts) == 1:
+            raise RuntimeError("Claude Code: API Error: 503 api.arena.ai не пустил запрос (arena:coding-router-preview)")
+        return "built"
+
+    monkeypatch.setattr(super_agent, "_step_once", once)
+    ctx = _ctx(tmp_path)
+    out = aio.run(super_agent.step(ctx, agent_id="xA1", role="Coder", spec=None, prompt="build A", ws=tmp_path,
+                                   description="A: Ядро", session_key="xA1"))
+    assert out == "built" and prompts[0] == "build A"
+    assert prompts[1].startswith(super_agent.RETRY_NOTE) and prompts[1].endswith("build A")  # goes on, not over
+    assert [e["type"] for e in ctx.st.events] == ["super_retry"] and ctx.st.events[0]["description"] == "A: Ядро"
+
+
+def test_a_request_error_or_a_stop_is_not_retried(tmp_path, monkeypatch):
+    import asyncio as aio
+
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "SUPER_STEP_RETRY_SECONDS", 0.01)
+    calls = []
+
+    async def bad(ctx, **kw):
+        calls.append(1)
+        raise RuntimeError("Claude Code: API Error: 400 Нет рабочего ключа groq для m: ключей нет")
+
+    monkeypatch.setattr(super_agent, "_step_once", bad)
+    with pytest.raises(RuntimeError):
+        aio.run(super_agent.step(_ctx(tmp_path), agent_id="r", role="Reviewer", spec=None, prompt="p", ws=tmp_path,
+                                 description="Ревью"))
+    assert calls == [1]
+    assert super_agent.api_hiccup(llm.LLMError(llm.TRANSIENT, "x"))
+    assert not super_agent.api_hiccup(super_agent.PlanError("API Error: 503"))
+    assert super_agent.api_hiccup(RuntimeError("Claude Code: API Error: 529 Overloaded"))
+
+    async def down(ctx, **kw):
+        ctx.st.stopped = True  # the user pressed «stop» while the step waits for its retry
+        raise RuntimeError("Claude Code: API Error: 502 сервис не отвечает")
+
+    monkeypatch.setattr(super_agent, "_step_once", down)
+    monkeypatch.setattr(get_settings(), "SUPER_STEP_RETRY_SECONDS", 30)
+    with pytest.raises(aio.CancelledError):
+        aio.run(super_agent.step(_ctx(tmp_path), agent_id="r", role="Reviewer", spec=None, prompt="p", ws=tmp_path,
+                                 description="Ревью"))

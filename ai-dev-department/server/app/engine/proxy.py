@@ -32,8 +32,8 @@ from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from app.agents import llm
-from app.agents.keypool import key_pool
-from app.agents.llm import KEY_PROBLEMS, OK, RATE_LIMITED, TRANSIENT
+from app.agents.keypool import key_outcome, key_pool
+from app.agents.llm import KEY_PROBLEMS, OK, RATE_LIMITED, REQUEST, TRANSIENT
 from app.config import get_settings
 from app.engine import translate
 
@@ -117,6 +117,42 @@ def too_large_message(provider: str, model: str, detail: str) -> str:
         text += ", а бесплатный Groq пропускает 6-12 тыс. токенов в минуту"
     return (text + ". Выберите для роли модель другого провайдера (или добавьте запасную), "
             f"либо встроенный движок. Ответ сервиса: {detail[:300]}")
+
+
+def _host(url: str) -> str:
+    return httpx.URL(url).host or url
+
+
+def switch_reason(status: int, page: str | None, cdn: str = "", outcome: str = "") -> str:
+    """Why the turn moves to another model, for the chat (short, no provider text)."""
+    if page == "edge":
+        return f"защита сайта{f' ({cdn})' if cdn else ''} не пустила запрос, HTTP {status}"
+    if page in ("site", "denied"):
+        return f"адрес ключа отвечает веб-страницей, а не API (HTTP {status})"
+    if outcome == TRANSIENT:
+        return f"сервис не отвечает (HTTP {status})" if status else "сервис не отвечает"
+    return f"провайдер отклонил запрос (HTTP {status})"
+
+
+def page_message(provider: str, model: str, target: str, status: int, page: str, title: str, cdn: str,
+                 own_address: bool = True) -> str:
+    """What the chat shows when a web page came instead of the API and no other model was left."""
+    host, shown = _host(target), f" «{title}»" if title else ""
+    if page == "edge":
+        return (f"{host} не пустил запрос ({provider}:{model}): {cdn or 'защита сайта'} ответил веб-страницей{shown} "
+                f"(HTTP {status}) вместо API. Ключ и адрес в порядке: защита сайта заблокировала IP этого сервера или "
+                "сам запрос, либо требует проверку «не робот». Другой модели со свободным ключом не нашлось. "
+                "Добавьте роли запасную модель другого провайдера; блок обычно снимается сам через несколько минут.")
+    if page == "error":
+        return f"{host} ({provider}:{model}) ответил страницей ошибки{shown} (HTTP {status}): сервис сейчас недоступен."
+    if page == "denied":
+        return (f"{host} ({provider}:{model}) не пускает этот сервер: веб-страница{shown} (HTTP {status}) вместо API. "
+                "Проверьте адрес ключа в Настройках (нужен адрес API, обычно …/v1) и доступ к нему с сервера.")
+    if not own_address:  # the address is ours (a provider of the catalogue), not the user's
+        return (f"{host} ({provider}:{model}) ответил веб-страницей{shown} (HTTP {status}) вместо API: сервис, похоже, "
+                "сменил адрес API или закрыт на обслуживание. Выберите для роли модель другого провайдера.")
+    return (f"{host} ({provider}:{model}) ответил веб-страницей{shown} (HTTP {status}), а не API: у ключа указан адрес "
+            "сайта. Укажите в Настройках адрес API из документации сервиса (обычно заканчивается на /v1).")
 
 
 def anthropic_base(provider: str, base_url: str | None) -> str | None:
@@ -433,6 +469,7 @@ async def _forward(token: str, request: Request, path: str) -> Response:
         # the whole conversation is in the request); only busy keys are worth a short wait
         if routes.more() and not await key_pool.has_available(access.user_id, routes.provider, routes.model):
             if await routes.advance("все ключи в лимите" + await _keys_state(access.user_id, routes.provider)):
+                transient = 0
                 continue
         provider, model = routes.provider, routes.model
         try:
@@ -440,9 +477,15 @@ async def _forward(token: str, request: Request, path: str) -> Response:
                                          max_wait=switch_after if routes.more() else None)
         except llm.LLMError as exc:
             if routes.more() and await routes.advance(llm.short_reason(exc.outcome, exc.status)):
+                transient = 0
                 continue
-            kind = "rate_limit_error" if exc.outcome == RATE_LIMITED else "authentication_error"
-            return _anthropic_error(429 if exc.outcome == RATE_LIMITED else 401, kind, str(exc))
+            if exc.outcome == RATE_LIMITED:
+                return _anthropic_error(429, "rate_limit_error", str(exc))
+            # never 401/403: Claude Code reads them as its own sign-in failing («Failed to authenticate»)
+            return _anthropic_error(400, "invalid_request_error",
+                                    f"Нет рабочего ключа {provider} для {model}"
+                                    f"{await _keys_state(access.user_id, provider)}. Проверьте ключи в Настройках "
+                                    "или выберите для роли модель другого провайдера.")
         except asyncio.CancelledError:
             return _anthropic_error(499, "api_error", "the run was stopped")
         body = routes.body()
@@ -482,33 +525,61 @@ async def _forward(token: str, request: Request, path: str) -> Response:
             if transient <= 3:
                 await asyncio.sleep(min(10.0, 2.0 * transient))
                 continue
+            if routes.more() and await routes.advance(f"сервис не отвечает ({type(exc).__name__})"):
+                transient = 0
+                continue
             return _anthropic_error(529, "overloaded_error", f"the provider did not answer ({type(exc).__name__})")
-        if upstream.status_code >= 400:
+        # a web page with 200 where the API answer should be (a site, a login page) is an error too
+        page_200 = upstream.status_code < 400 and "html" in upstream.headers.get("content-type", "").lower()
+        if upstream.status_code >= 400 or page_200:
             data = await upstream.aread()
             await upstream.aclose()
             await client.aclose()
-            message = llm._error_message(upstream)
-            if (not openai_mode and lease.provider.kind == "openai" and upstream.status_code in (404, 405)
-                    and "model" not in message.lower()):  # no such route (not: no such model)
-                # this aggregator has no /v1/messages after all: speak OpenAI to it from now on
+            status_code = upstream.status_code
+            err = llm.http_error(upstream, lease.provider.id)
+            message, page = str(err), err.page
+            if path.endswith("count_tokens") and (status_code in (404, 405) or page in ("site", "denied")):
+                # no token counting there: an estimate does (and it tells nothing about the messages route)
+                await key_pool.release(lease, OK)
+                return JSONResponse({"input_tokens": max(1, len(raw) // 4)})
+            if (not openai_mode and lease.provider.kind == "openai" and path == "/v1/messages"
+                    and ((status_code in (404, 405) and "model" not in message.lower())
+                         or (page == "site" and lease.provider.needs_base_url))):
+                # no such route (not: no such model), or a site page there: this aggregator has no
+                # /v1/messages after all - speak OpenAI to it from now on
                 _OPENAI_ONLY.add(lease.key_id)
                 await key_pool.release(lease, OK)
                 logger.info("Engine proxy: %s key …%s has no Anthropic API; translating to OpenAI", provider, lease.tail)
                 continue
-            outcome, retry = llm.classify(upstream.status_code, message, upstream.headers, lease.provider.id)
-            trace = next((upstream.headers[h] for h in ("x-arena-trace-id", "request-id", "x-request-id")
+            outcome, retry = key_outcome(err, lease), err.retry_after
+            trace = next((upstream.headers[h] for h in ("x-arena-trace-id", "request-id", "x-request-id", "cf-ray")
                           if h in upstream.headers), "")
-            logger.warning("Engine proxy: %s %s model=%s -> HTTP %s (%s) ~%s tokens%s: %s", provider,
-                           "OpenAI protocol" if openai_mode else "Anthropic API", model, upstream.status_code,
-                           outcome, estimate_tokens(send_body), f" trace={trace}" if trace else "", message[:300])
-            await key_pool.release(lease, outcome, status=upstream.status_code, retry_after=retry)
+            title = cdn = ""
+            if page:
+                text = upstream.text[:40000]
+                title, cdn = llm.page_title(text), llm.edge_name(upstream, text)
+            logger.warning("Engine proxy: run=%s %s %s model=%s key …%s -> HTTP %s (%s%s) ~%s tokens%s: %s",
+                           access.run_id, provider, "OpenAI protocol" if openai_mode else "Anthropic API", model,
+                           lease.tail, status_code, outcome, f", web page: {page}" if page else "",
+                           estimate_tokens(send_body), f" trace={trace}" if trace else "", message[:300])
+            if page:  # what stood in front of the API: the server and the CDN's verdict, never the page
+                logger.warning("Engine proxy: the web page from %s: title=%r server=%r cf-mitigated=%r",
+                               target.split("?")[0], title, upstream.headers.get("server", ""),
+                               upstream.headers.get("cf-mitigated", ""))
+            await key_pool.release(lease, outcome, status=status_code, retry_after=retry,
+                                   reason=llm.page_reason(page, status_code) if outcome in KEY_PROBLEMS else None)
             if outcome in KEY_PROBLEMS:
                 logger.info("Engine proxy: %s key …%s -> %s; trying another key", provider, lease.tail, outcome)
                 continue  # another key of the pool (or wait for one)
-            if outcome == TRANSIENT and transient < 3:
+            if outcome == TRANSIENT:
                 transient += 1
-                await asyncio.sleep(min(10.0, retry or 2.0 * transient))
-                continue
+                # a firewall's block seldom lifts in seconds: one more try, then another model takes the turn
+                if transient <= (1 if page == "edge" and routes.more() else 3):
+                    await asyncio.sleep(min(10.0, retry or 2.0 * transient))
+                    continue
+                if routes.more() and await routes.advance(switch_reason(status_code, page, cdn, outcome)):
+                    transient = 0
+                    continue
             if (upstream.status_code == 404 and "model" in message.lower() and routes.more()
                     and await routes.advance("модель не найдена")):
                 continue  # e.g. a fallback model the aggregator no longer has
@@ -556,6 +627,24 @@ async def _forward(token: str, request: Request, path: str) -> Response:
                 if routes.more() and await routes.advance("запрос больше лимита модели (413)"):
                     continue
                 return _anthropic_error(400, "invalid_request_error", too_large_message(provider, model, message))
+            # the provider turned this request down (Arena's 403 organization_* / 402 «paid models only» / 422
+            # «model not allowed»), or a web page came: another model may well take it
+            if (outcome == REQUEST and (status_code in (401, 402, 403, 422) or page)
+                    and routes.more() and await routes.advance(switch_reason(status_code, page, cdn, outcome))):
+                transient = 0
+                continue
+            if page == "edge":  # Claude Code waits and asks again (a block often lifts in minutes)
+                return _anthropic_error(503, "api_error",
+                                        page_message(provider, model, target, status_code, page, title, cdn))
+            if page:
+                return _anthropic_error(status_code if status_code >= 500 or status_code == 429 else 400,
+                                        "api_error" if status_code >= 500 else "invalid_request_error",
+                                        page_message(provider, model, target, status_code, page, title, cdn,
+                                                     own_address=lease.provider.needs_base_url))
+            if status_code in (401, 403):
+                # never 401/403: Claude Code reads them as its own sign-in failing («Failed to authenticate»)
+                return _anthropic_error(400, "invalid_request_error",
+                                        f"{provider}:{model} отклонил запрос (HTTP {status_code}): {message}")
             kind = upstream.headers.get("content-type", "")
             if "json" in kind and not openai_mode:
                 return Response(data, status_code=upstream.status_code, media_type="application/json")
@@ -583,10 +672,20 @@ async def _forward(token: str, request: Request, path: str) -> Response:
                     if transient <= 3:
                         await asyncio.sleep(min(15.0, 3.0 * transient))
                         continue
+                    if routes.more() and await routes.advance("сервис занят (ошибка в ответе)"):
+                        transient = 0
+                        continue
                     return _anthropic_error(529, "overloaded_error", str(err.get("message") or "the provider is busy"))
                 msg = translate.from_openai(parsed, model)
             except ValueError:
                 await key_pool.release(lease, TRANSIENT)
+                transient += 1
+                if transient <= 2:
+                    await asyncio.sleep(2.0 * transient)
+                    continue
+                if routes.more() and await routes.advance("сервис ответил не JSON"):
+                    transient = 0
+                    continue
                 return _anthropic_error(502, "api_error", "the provider did not answer with JSON")
             usage = msg["usage"]
             access.tokens[0] += usage["input_tokens"]
