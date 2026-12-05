@@ -54,6 +54,9 @@ class Preview:
     used: float = field(default_factory=time.monotonic)
     log: collections.deque = field(default_factory=lambda: collections.deque(maxlen=200))
     reader: asyncio.Task | None = None
+    remote: object | None = None  # a RemoteBox (app/sandbox_vm): the service runs in its container
+    forwarder: object | None = None  # 127.0.0.1:<port> -> the container's service
+    remote_alive: bool = False
 
     @property
     def local_url(self) -> str:
@@ -65,6 +68,8 @@ class Preview:
 
     @property
     def alive(self) -> bool:
+        if self.remote is not None:
+            return self.remote_alive
         return self.proc is not None and self.proc.returncode is None
 
     def tail(self, n: int = 20) -> str:
@@ -155,6 +160,12 @@ async def _answers(port: int) -> bool:
 
 
 async def _kill(p: Preview) -> None:
+    if p.remote is not None:
+        p.remote_alive = False
+        if p.forwarder is not None:
+            await p.forwarder.close()
+        await p.remote.service_stop(_svc_name(p.key))
+        return
     if p.proc is not None and p.proc.returncode is None:
         for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
             try:
@@ -211,6 +222,52 @@ def _clean_cwd(workspace: Path, cwd: str) -> str:
     return "." if target == root else str(target.relative_to(root))
 
 
+def _svc_name(key: str) -> str:
+    import hashlib
+
+    return "s" + hashlib.sha1(key.encode()).hexdigest()[:12]
+
+
+async def _start_remote(box, key: str, workspace: Path, command: str, cwd: str, path: str, chat_id, user_id,
+                        title: str, wait: float) -> Preview:
+    """The service in the workspace's container on a sandbox VM, seen here through a local forwarder."""
+    from app.sandbox_vm import remote
+
+    port = remote.free_port()
+    fwd = remote.Forwarder(box, port)
+    try:
+        await box.service_start(_svc_name(key), command, cwd, port)
+        await fwd.start()
+    except (remote.RemoteError, OSError) as exc:
+        await fwd.close()
+        raise PreviewError(f"could not start in the sandbox VM: {exc}") from None
+    p = Preview(key=key, workspace=workspace, command=command, cwd=cwd, path=path, port=port, proc=None,
+                chat_id=chat_id, user_id=user_id, title=title or command.split()[0][:60], remote=box,
+                forwarder=fwd, remote_alive=True)
+    _RUNNING[key] = p
+    logger.info("Preview %s: starting «%s» in sandbox %s on port %s", key, command[:120], box.box, port)
+    deadline = time.monotonic() + wait
+    st: dict = {}
+    while time.monotonic() < deadline:
+        try:
+            st = await box.service_status(_svc_name(key), port)
+        except remote.RemoteError:
+            st = {}
+        p.log.clear()
+        p.log.extend((st.get("tail") or "").splitlines()[-200:])
+        if st and not st.get("alive"):
+            tail = p.tail()
+            await stop(key)
+            raise PreviewError(f"the service exited. Its output:\n{tail}")
+        if st.get("ready"):
+            return p
+        await asyncio.sleep(1.5)
+    tail = p.tail()
+    await stop(key)
+    raise PreviewError(f"it did not answer on 127.0.0.1:$PORT within {int(wait)} s (does it listen on $PORT?). "
+                       f"Its output:\n{tail}")
+
+
 async def start(workspace, command: str, *, cwd: str = ".", path: str = "/", chat_id: int | None = None,
                 user_id: int | None = None, title: str = "", wait: float | None = None) -> Preview:
     """Run the service and wait until it answers on its port. Raises PreviewError with its output."""
@@ -230,6 +287,15 @@ async def start(workspace, command: str, *, cwd: str = ".", path: str = "/", cha
     async with _LOCKS.setdefault(key, asyncio.Lock()):
         await stop(key)
         await _make_room(key)
+        from app.sandbox_vm import remote
+
+        box = remote.for_workspace(workspace)
+        if box is not None:
+            p = await _start_remote(box, key, workspace, command, cwd, path, chat_id, user_id, title, wait)
+            if chat_id:
+                _save(chat_id, {"command": command, "cwd": cwd, "path": path, "title": p.title,
+                                "workspace": str(workspace), "user_id": user_id})
+            return p
         port = _free_port()
         try:
             proc = await asyncio.create_subprocess_exec(

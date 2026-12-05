@@ -53,6 +53,13 @@ AGENT_TEXT = {
               "what failed. Use to verify work.",
     "Integrator": "Wires parts together: builds, dependencies, configuration, git, deployment scripts.",
 }
+REMOTE_PROMPT = """Your commands run in your own Linux sandbox (a Docker container on a separate VM: Ubuntu, root,
+internet; apt-get, pip, npm, Node, Python and Chromium are there; install what you need). Run them with
+mcp__aidd__Bash - the built-in Bash is off. The project folder is /work there and the same files here:
+Read / Edit / Write work as usual and are synced to the sandbox before each command; what a command
+creates or changes comes back after it (node_modules, .venv and caches stay in the sandbox). Start a
+service with mcp__aidd__Preview (it runs in the sandbox too)."""
+
 APPEND_PROMPT = """You work inside AIDD, a web app: the user writes to you in a chat and sees your steps there.
 - Answer in the user's language.
 - The user sees only what you send: show finished deliverables (a prototype page, a document, a spreadsheet, an
@@ -334,8 +341,13 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
                              defer_files=defer_files, chat_id=getattr(chat, "id", None))
     token = proxy.open_access(access)
     base = f"{s.ENGINE_CALLBACK_URL.rstrip('/')}/api/llm-proxy/{token}"
-    mcp = {"mcpServers": {"aidd": {"command": sys.executable, "args": ["-I", str(MCP_SERVER)],
-                                   "env": {"AIDD_URL": base}}}}
+    from app.sandbox_vm import remote
+
+    on_vm = remote.for_workspace(ws) is not None  # commands go to a container on a sandbox VM
+    mcp_env = {"AIDD_URL": base}
+    if on_vm:
+        mcp_env["AIDD_REMOTE_BASH"] = "1"
+    mcp = {"mcpServers": {"aidd": {"command": sys.executable, "args": ["-I", str(MCP_SERVER)], "env": mcp_env}}}
     append = APPEND_PROMPT
     agents = {}
     if mode == "department":
@@ -346,6 +358,8 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
         append += "\n\n" + lead.instructions
     if extra_prompt:
         append += "\n\n" + extra_prompt
+    if on_vm:
+        append += "\n\n" + REMOTE_PROMPT
 
     explicit = session  # a «Super agent» step names its conversation before the start
     session = session or (getattr(chat, "engine_session", None) if chat is not None else None)
@@ -367,6 +381,8 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
     if int(s.ENGINE_AUTOCOMPACT_TOKENS or 0) >= 100000:  # the CLI takes 100k at least
         argv += ["--autocompact", str(int(s.ENGINE_AUTOCOMPACT_TOKENS))]
     blocked = list(disallowed or [])
+    if on_vm:  # the built-in Bash would run here, not in the sandbox: mcp__aidd__Bash runs there
+        blocked += ["Bash", "BashOutput", "KillShell", "KillBash"]
     if lead.provider != "anthropic":
         # Claude Code's own web search is a server tool run by Anthropic's API: an aggregator cannot run
         # it, so every call would fail; mcp__aidd__WebSearch searches instead (app/websearch)
@@ -387,7 +403,8 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
            "ANTHROPIC_DEFAULT_SONNET_MODEL": by_role.get("Coder") or lead.model,
            "ANTHROPIC_DEFAULT_HAIKU_MODEL": small, "ANTHROPIC_SMALL_FAST_MODEL": small,
            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1", "DISABLE_AUTOUPDATER": "1", "DISABLE_TELEMETRY": "1",
-           "DISABLE_ERROR_REPORTING": "1", "ENABLE_TOOL_SEARCH": "false", "API_TIMEOUT_MS": "600000"}
+           "DISABLE_ERROR_REPORTING": "1", "ENABLE_TOOL_SEARCH": "false", "API_TIMEOUT_MS": "600000",
+           "MCP_TOOL_TIMEOUT": "720000"}
     if s.ENGINE_DISABLE_BETAS:
         env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
 

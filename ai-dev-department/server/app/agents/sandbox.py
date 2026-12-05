@@ -9,6 +9,10 @@ plug in later:
     commit(message) / diff(base) / changed(base) / apply(patch)   its work as a git patch
     release()                                      stop what runs there and give it back
 
+Sandbox VMs (app/sandbox_vm, SANDBOX_BACKEND=auto|vm): the same folder, but exec / Bash / Preview run in
+a Docker container on a free sandbox VM (files are synced both ways around each command); the container
+is removed on release(). No free VM: it stays local.
+
 LocalSandbox (the default): a copy of the project in DATA_DIR/workspaces/chat-<id>.super/run-<run>/<name>
 with its own git store (base commit = the state it was copied from), run in the same bwrap sandbox as
 every agent here (only that folder is writable; the server's data, .env and home are hidden). Folders
@@ -115,8 +119,12 @@ class LocalSandbox:
     async def release(self, keep: bool | None = None) -> None:
         from app.agents import preview
 
+        from app.sandbox_vm import remote
+
         await preview.stop_under(self.workspace)
-        if keep if keep is not None else get_settings().SUPER_KEEP_COPIES:
+        keep = keep if keep is not None else get_settings().SUPER_KEEP_COPIES
+        await remote.detach(self.workspace, keep=bool(keep))
+        if keep:
             return
         await asyncio.to_thread(shutil.rmtree, self.workspace, True)
 
@@ -260,8 +268,12 @@ class LocalSandbox:
 
 
 async def lease(sid: str, dest: Path, source: Path) -> LocalSandbox:
-    """A sandbox for one executor: the one left from an earlier start of the run, else a fresh copy."""
-    found = await asyncio.to_thread(LocalSandbox.open, sid, dest)
-    if found is not None:
-        return found
-    return await asyncio.to_thread(LocalSandbox.create, sid, dest, source)
+    """A sandbox for one executor: the one left from an earlier start of the run, else a fresh copy.
+    With sandbox VMs (app/sandbox_vm) its commands and services run in a container on a free VM."""
+    from app.sandbox_vm import remote
+
+    box = await asyncio.to_thread(LocalSandbox.open, sid, dest)
+    if box is None:
+        box = await asyncio.to_thread(LocalSandbox.create, sid, dest, source)
+    await remote.attach(box.workspace)
+    return box

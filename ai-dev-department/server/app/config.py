@@ -314,6 +314,14 @@ class Settings(BaseSettings):
     SUPER_MAX_HOURS: float = 10  # the whole execution at most
     SUPER_STEP_MINUTES: int = 180  # one agent's step (an executor's build) at most
     SUPER_KEEP_COPIES: bool = False  # keep the executors' copies after the run (debugging)
+    # --- Sandbox VMs (app/sandbox_vm): «Super agent» sandboxes run their commands and services in a Docker
+    # container on a dedicated Instabox VM (sbxNN), removed after the task; the VMs are kept awake.
+    # auto = a VM when one is free, else locally in bwrap; vm = the same, warns when none is free; local = never
+    SANDBOX_BACKEND: str = "auto"
+    SANDBOX_VM_KEYS: str = "/etc/aidd/sandbox-keys.json"  # {"sbx01": {"key": "<Instabox API key>"}, ...}
+    SANDBOX_VM_SLOTS: int = 2  # sandboxes on one VM at once
+    SANDBOX_VM_MEMORY: str = "3g"  # one container's memory cap
+    SANDBOX_VM_BASE_IMAGE: str = "mcr.microsoft.com/playwright:v1.49.1-noble"  # Node + Chromium; Python added
     # --- Live previews of services the agents build (app/agents/preview.py) ---
     PREVIEW_ENABLED: bool = True
     PREVIEW_IDLE_MINUTES: int = 180  # a preview nobody opened this long is stopped (it starts again on open)

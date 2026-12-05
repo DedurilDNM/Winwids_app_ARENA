@@ -250,6 +250,18 @@ async def _bash(ctx: ToolContext, a: dict) -> str:
     if not isinstance(command, str) or not command.strip():
         raise ToolError("command is required")
     timeout = min(600.0, max(1.0, float(a.get("timeout") or ctx.bash_timeout)))
+    from app.sandbox_vm import remote
+
+    box = remote.for_workspace(ctx.workspace)
+    if box is not None:  # this workspace runs its commands in a container on a sandbox VM
+        try:
+            code, out = await box.exec(command, timeout)
+        except remote.RemoteError as exc:
+            raise ToolError(str(exc)) from None
+        text = _cap(out)
+        if code is None:
+            return f"{text}\n[timed out after {timeout:.0f}s; the command was stopped]"
+        return f"{text}\n[exit code {code}]" if code else (text or "(no output)")
     env = {k: os.environ[k] for k in _SAFE_ENV if k in os.environ}
     import sys
 
