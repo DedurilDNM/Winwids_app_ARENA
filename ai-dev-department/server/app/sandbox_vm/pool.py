@@ -137,16 +137,28 @@ def keys_path() -> Path:
     return Path(str(get_settings().SANDBOX_VM_KEYS or "/etc/aidd/sandbox-keys.json"))
 
 
+_KEYS_SEEN: list = [None]
+
+
 def _load_keys() -> dict[str, str]:
+    path = keys_path()
     try:
-        raw = json.loads(keys_path().read_text())
-    except (OSError, ValueError):
+        raw = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:  # unreadable for the service user, or not JSON: say so once
+        if _KEYS_SEEN[0] != f"err:{exc}":
+            _KEYS_SEEN[0] = f"err:{exc}"
+            logger.warning("Sandbox VMs: cannot read %s: %s", path, exc)
         return {}
     out = {}
     for name, v in (raw or {}).items():
         key = v.get("key") if isinstance(v, dict) else v
         if isinstance(key, str) and key.strip():
             out[str(name)] = key.strip()
+    if _KEYS_SEEN[0] != sorted(out):
+        _KEYS_SEEN[0] = sorted(out)
+        logger.warning("Sandbox VMs: %d key(s) in %s: %s", len(out), path, ", ".join(sorted(out)) or "-")
     return out
 
 
@@ -390,7 +402,15 @@ async def tend(vm: Vm) -> None:
 
 async def tend_all() -> None:
     sync_config()
-    await asyncio.gather(*(tend(vm) for vm in vms()), return_exceptions=True)
+    before = {vm.name: (vm.state, vm.ready, vm.note) for vm in vms()}
+    results = await asyncio.gather(*(tend(vm) for vm in vms()), return_exceptions=True)
+    for vm, res in zip(vms(), results):
+        if isinstance(res, Exception):
+            vm.note = f"{type(res).__name__}: {res}"[:300]
+        now = (vm.state, vm.ready, vm.note)
+        if before.get(vm.name) != now:  # only changes go to the log
+            logger.warning("Sandbox VM %s: state=%s ready=%s agent=%s image=%s %s", vm.name, vm.state, vm.ready,
+                           vm.agent_ok, vm.image, vm.note)
 
 
 async def keep_awake_forever(every: float = 60) -> None:
