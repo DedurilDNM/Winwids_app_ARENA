@@ -256,6 +256,9 @@ def _sandbox(argv: list[str], ws: Path, binary: str, read_roots: list[Path]) -> 
     if any(real.startswith(h + "/") for h in hidden):  # e.g. ~/.local/share/claude/versions/<v>
         out += ["--ro-bind", real, real]
     out += ["--bind", wsr, wsr]
+    from app.agents import shared_cache
+
+    out += shared_cache.bwrap_args()
     for root in read_roots:
         path = str(Path(root).resolve())
         if path.startswith(str(DATA_DIR)) and Path(path).is_dir():
@@ -312,6 +315,9 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
     if binary is None:
         raise RuntimeError("Claude Code is not installed on the server")
     s = get_settings()
+    from app.services import disk
+
+    await disk.guard_async(st.run_id)  # a full disk kills the turn later, in the database
     ws = workspace or st.workspace
     home = ws / ".home"
     home.mkdir(parents=True, exist_ok=True)
@@ -407,6 +413,9 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
            "MCP_TOOL_TIMEOUT": "720000"}
     if s.ENGINE_DISABLE_BETAS:
         env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] = "1"
+    from app.agents import shared_cache
+
+    env.update(shared_cache.env())
 
     if chat is not None and not resume:
         # kept before the start: if the server dies mid-turn, the continued turn resumes this conversation

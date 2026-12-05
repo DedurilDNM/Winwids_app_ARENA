@@ -237,6 +237,9 @@ def _bash_argv(ctx: ToolContext, command: str) -> list[str]:
     if env_file.exists():
         argv += ["--ro-bind", "/dev/null", str(env_file)]
     argv += ["--bind", ws, ws]
+    from app.agents import shared_cache
+
+    argv += shared_cache.bwrap_args()
     for root in ctx.read_roots:  # the skills' own scripts and references, read-only
         path = str(Path(root).resolve())
         if path.startswith(str(DATA_DIR)) and Path(path).is_dir():
@@ -270,6 +273,9 @@ async def _bash(ctx: ToolContext, a: dict) -> str:
     home = ctx.workspace / ".home"
     home.mkdir(exist_ok=True)
     env.update({"HOME": str(home), "CI": "1", "NO_COLOR": "1"})
+    from app.agents import shared_cache
+
+    env.update(shared_cache.env())
     proc = await asyncio.create_subprocess_exec(
         *_bash_argv(ctx, command), cwd=str(ctx.workspace), env=env, stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=True)

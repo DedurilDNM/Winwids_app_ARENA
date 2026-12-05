@@ -295,6 +295,11 @@ async def lifespan(app: FastAPI):
 
     # sandbox VMs (sbxNN): kept awake, the agent installed, while /etc/aidd/sandbox-keys.json exists
     sandbox_vms_task = asyncio.create_task(sandbox_vms.keep_awake_forever())
+    from app.services import disk as disk_space
+
+    # per-chat download caches, old «Super agent» copies, idle chats' node_modules/.venv: freed regularly
+    disk_task = (asyncio.create_task(disk_space.housekeeping_forever())
+                 if settings.DISK_HOUSEKEEPING_MINUTES > 0 else None)
     runs_task = None
     if runs_to_resume:
         runs_task = asyncio.create_task(department.resume_later(runs_to_resume, settings.AUTO_RESUME_DELAY_SECONDS))
@@ -311,6 +316,8 @@ async def lifespan(app: FastAPI):
         radar_task.cancel()
     previews_task.cancel()
     sandbox_vms_task.cancel()
+    if disk_task is not None:
+        disk_task.cancel()
     try:
         await previews.shutdown()
     except Exception:

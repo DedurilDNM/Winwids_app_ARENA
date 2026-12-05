@@ -34,6 +34,7 @@ os.environ["RADAR_ENABLED"] = "false"  # no network: test_radar drives the radar
 os.environ["RADAR_FILE"] = str(_TMP / "radar.json")
 os.environ["SANDBOX_VM_KEYS"] = str(_TMP / "sandbox-keys.json")  # none: sandboxes stay local (test_sandbox_vm)
 
+os.environ["DISK_HOUSEKEEPING_MINUTES"] = "0"  # never clean the real data/ folder from tests
 os.environ["TEST_DB_PATH"] = str(_TMP / "test.db")
 
 
