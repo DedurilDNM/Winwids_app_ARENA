@@ -350,6 +350,9 @@ async def step(ctx: Ctx, *, agent_id: str, role: str, spec: AgentSpec, prompt: s
 
     note = TEAM_NOTE if agent_id != "lead" else ""
     async with ctx.sem:
+        from app.services import disk
+
+        await disk.guard_async(ctx.run_id)
         if ctx.use_cc:
             from app.engine import claude_code
 

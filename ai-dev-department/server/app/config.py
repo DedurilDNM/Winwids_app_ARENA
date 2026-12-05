@@ -314,6 +314,13 @@ class Settings(BaseSettings):
     SUPER_MAX_HOURS: float = 10  # the whole execution at most
     SUPER_STEP_MINUTES: int = 180  # one agent's step (an executor's build) at most
     SUPER_KEEP_COPIES: bool = False  # keep the executors' copies after the run (debugging)
+    DISK_MIN_FREE_GB: float = 1.5  # an agent turn/step does not start with less free space on the data disk (0 = off)
+    # one download cache for every chat (DATA_DIR/cache: Playwright browsers, pip, npm, uv) instead of a copy
+    # in each chat's .home - a chat that ran Playwright kept ~0.7-1 GB of browsers of its own
+    AGENT_SHARED_CACHE: bool = True
+    DISK_HOUSEKEEPING_MINUTES: int = 30  # how often the server frees what it can (0 = off), first pass at startup
+    DISK_IDLE_CHAT_DAYS: int = 14  # a chat untouched this long loses its rebuildable folders (node_modules, .venv...)
+    DISK_SUPER_COPIES_HOURS: int = 24  # copies left by a finished/failed «Super agent» run are removed after this
     # --- Sandbox VMs (app/sandbox_vm): «Super agent» sandboxes run their commands and services in a Docker
     # container on a dedicated Instabox VM (sbxNN), removed after the task; the VMs are kept awake.
     # auto = a VM when one is free, else locally in bwrap; vm = the same, warns when none is free; local = never

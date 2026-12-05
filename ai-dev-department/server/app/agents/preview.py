@@ -132,6 +132,9 @@ def _env(workspace: Path, port: int) -> dict:
     home.mkdir(parents=True, exist_ok=True)
     env.update({"HOME": str(home), "PORT": str(port), "HOST": "127.0.0.1", "BIND": f"127.0.0.1:{port}",
                 "NO_COLOR": "1", "PYTHONUNBUFFERED": "1", "BROWSER": "none", "NODE_ENV": "production"})
+    from app.agents import shared_cache
+
+    env.update(shared_cache.env())
     return env
 
 

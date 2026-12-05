@@ -136,6 +136,10 @@ class RunState:
 async def _run_node(st: RunState, role: str, prompt: str, agent_id: str, parent: str | None, depth: int,
                     description: str = "", *, spec: AgentSpec | None = None, history: list[dict] | None = None) -> str:
     spec = spec or st.specs[role]
+    if parent is None:  # a turn starts: not on a full disk (it would die later, in the database)
+        from app.services import disk
+
+        await disk.guard_async(st.run_id)
     skills = skill_set(st.user_id, spec.skills)
     max_depth = int(_s("AGENT_MAX_DEPTH", 1))
 
