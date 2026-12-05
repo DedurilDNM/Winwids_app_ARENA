@@ -370,3 +370,63 @@ def test_adding_a_custom_key_with_the_site_address_finds_the_api(api, monkeypatc
     assert bad.status_code == 400 and "/v1" in bad.json()["detail"]
     models = api.get("/api/keys/models/all").json()["providers"]
     assert any(p["provider"] == "custom" for p in models)
+
+
+# ------------------------------------------------------------------ web pages instead of the API (2026-12-05)
+
+def _page(status, title, headers=None, body=""):
+    return httpx.Response(status, text=f"<!DOCTYPE html><html><head><title>{title}</title></head><body>{body}</body></html>",
+                          headers={"content-type": "text/html; charset=UTF-8", **(headers or {})})
+
+
+def test_web_pages_are_sorted_by_what_stands_in_front_of_the_api():
+    cf = {"server": "cloudflare", "cf-ray": "8f00-AMS"}
+    block = llm.page_error(_page(403, "Attention Required! | Cloudflare", cf, "Sorry, you have been blocked"), "arena")
+    assert (block.outcome, block.page) == (llm.TRANSIENT, "edge") and "Cloudflare" in str(block)
+    assert "Attention Required" in str(block) and "<html" not in str(block)
+    challenge = llm.page_error(_page(403, "Just a moment...", {"cf-mitigated": "challenge"}), "custom")
+    assert challenge.page == "edge"  # a bot check even at a «custom» address
+    assert llm.page_error(_page(403, "Forbidden"), "groq").page == "edge"  # a known API answers 403 in JSON
+    denied = llm.page_error(_page(403, "403 Forbidden", {"server": "nginx"}), "custom")
+    assert (denied.outcome, denied.page) == (llm.INVALID, "denied")
+    down = llm.page_error(_page(502, "502 Bad Gateway", {"server": "nginx"}), "custom")
+    assert (down.outcome, down.page) == (llm.TRANSIENT, "error") and "502 Bad Gateway" in str(down)
+    big = llm.page_error(_page(413, "413 Request Entity Too Large", {"server": "nginx"}), "custom")
+    assert (big.outcome, big.page) == (llm.REQUEST, "error") and "too large" in str(big)
+    site = llm.page_error(_page(200, "Agg — AI for all"), "custom")
+    assert (site.outcome, site.page, str(site)) == (llm.REQUEST, "site", llm.NOT_AN_API)
+    assert llm.page_error(httpx.Response(403, json={"error": {"message": "x"}}), "arena") is None  # JSON: not a page
+    assert llm.page_reason("site", 200).startswith("адрес не API") and llm.page_reason(None, 500) is None
+
+
+def test_a_custom_key_at_a_site_address_leaves_the_pool_and_the_call_goes_on(monkeypatch):
+    def handler(request):
+        if "2222" in request.headers["authorization"]:
+            return httpx.Response(200, json={"choices": [{"message": {"content": "hi"}, "finish_reason": "stop"}]})
+        return _page(200, "Our site")
+
+    monkeypatch.setattr(llm, "CLIENT_FACTORY", lambda p, s, b: llm.OpenAICompatible(
+        p, s, b or "https://agg.example/v1", transport=httpx.MockTransport(handler)))
+
+    async def go():
+        pool, sessions, events, engine = await _pool_with_keys(["sk-site-1111", "sk-good-2222"], provider="custom")
+        pool._last_lease = {}  # the site key first
+        results = [await pool.complete(1, "custom", REQ) for _ in range(2)]
+        st = await _statuses(sessions)
+        await engine.dispose()
+        return results, st, events
+
+    results, st, events = asyncio.run(go())
+    assert all(r.text == "hi" for r in results)
+    assert st == {"k1": "invalid", "k2": "available"}
+    assert [e for e in events if e["type"] == "key_invalid"][0]["reason"].startswith("адрес не API")
+
+
+def test_a_key_behind_a_firewall_block_is_not_added_as_bad(api, monkeypatch):
+    def blocked(request):
+        return _page(403, "Attention Required! | Cloudflare", {"server": "cloudflare", "cf-ray": "1"})
+
+    monkeypatch.setattr(llm, "CLIENT_FACTORY", lambda p, s, b: llm.OpenAICompatible(
+        p, s, b, transport=httpx.MockTransport(blocked)))
+    r = api.post("/api/keys", json={"provider": "arena", "key": "arena-key-0001"})
+    assert r.status_code == 502 and "Cloudflare" in r.json()["detail"] and "key and the address are fine" in r.json()["detail"]

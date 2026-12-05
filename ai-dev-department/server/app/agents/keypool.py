@@ -203,7 +203,9 @@ class KeyPool:
                 pass
 
     async def release(self, lease: Lease, outcome: str, *, status: int | None = None,
-                      retry_after: float | None = None, tokens: tuple[int, int] = (0, 0)) -> None:
+                      retry_after: float | None = None, tokens: tuple[int, int] = (0, 0),
+                      reason: str | None = None) -> None:
+        """`reason`: the key's status line when it leaves the pool (default: from outcome + status)."""
         async with self._lock:
             self._busy[lease.key_id] = max(0, self._busy[lease.key_id] - 1)
         now = utcnow()
@@ -225,13 +227,13 @@ class KeyPool:
                 wait = retry_after if (outcome == RATE_LIMITED and retry_after and 0 < retry_after < check) else check
                 key.status, key.limited_at = "limited", now
                 key.next_check_at = now + timedelta(seconds=wait)
-                key.status_reason = short_reason(outcome, status)
+                key.status_reason = reason or short_reason(outcome, status)
                 event = {"type": "key_limited", "key_id": key.id, "provider": key.provider, "tail": key.key_tail,
                          "label": key.label, "reason": key.status_reason}
             elif outcome == INVALID and key.status != "disabled":
                 key.status = "invalid"
                 key.next_check_at = now + timedelta(seconds=float(_setting("KEYPOOL_INVALID_CHECK_SECONDS", 3600)))
-                key.status_reason = short_reason(outcome, status)
+                key.status_reason = reason or short_reason(outcome, status)
                 event = {"type": "key_invalid", "key_id": key.id, "provider": key.provider, "tail": key.key_tail,
                          "label": key.label, "reason": key.status_reason}
             await db.commit()
@@ -264,8 +266,10 @@ class KeyPool:
             try:
                 resp = await client.create(req)
             except LLMError as exc:
-                await self.release(lease, exc.outcome, status=exc.status, retry_after=exc.retry_after)
-                if exc.outcome in KEY_PROBLEMS:
+                outcome = key_outcome(exc, lease)
+                await self.release(lease, outcome, status=exc.status, retry_after=exc.retry_after,
+                                   reason=llm.page_reason(exc.page, exc.status))
+                if outcome in KEY_PROBLEMS:
                     previous = lease
                     continue  # straight to another key
                 if exc.outcome == TRANSIENT and transient < 3:
@@ -300,13 +304,15 @@ class KeyPool:
             probe_model = model or (key.last_model if key.status == "limited" else None)
             was = key.status
         client = llm.make_client(provider, secret, base_url)
-        status = None
+        status = page = None
         try:
             await client.probe(probe_model)
             outcome = OK
         except LLMError as exc:
-            outcome, status = exc.outcome, exc.status
-            if outcome == REQUEST and probe_model:  # e.g. the model was removed: the key itself is fine
+            outcome, status, page = exc.outcome, exc.status, exc.page
+            if page == "site" and provider.needs_base_url:  # the key's address is a site: unusable as it is
+                outcome = INVALID
+            elif outcome == REQUEST and probe_model and not page:  # e.g. the model was removed: the key is fine
                 outcome = OK
         except Exception:
             outcome = TRANSIENT
@@ -333,7 +339,7 @@ class KeyPool:
                 key.status_reason = short_reason(outcome, status)
                 key.next_check_at = now + timedelta(seconds=float(_setting("KEYPOOL_CHECK_SECONDS", 300)))
             elif outcome == INVALID:
-                key.status, key.status_reason = "invalid", short_reason(outcome, status)
+                key.status, key.status_reason = "invalid", llm.page_reason(page, status) or short_reason(outcome, status)
                 key.next_check_at = now + timedelta(seconds=float(_setting("KEYPOOL_INVALID_CHECK_SECONDS", 3600)))
             else:  # temporary trouble: look again at the next regular check
                 key.next_check_at = now + timedelta(seconds=float(_setting("KEYPOOL_CHECK_SECONDS", 300)))
@@ -374,6 +380,15 @@ class KeyPool:
 
 
 key_pool = KeyPool()
+
+
+def key_outcome(exc: LLMError, lease: Lease) -> str:
+    """What a failed call says about the key: a web page from the key's own address (a «custom»
+    aggregator whose base URL is a site) makes the key unusable - it leaves the pool, the call goes on
+    with another key; the same page from a provider we know the address of is not the key's fault."""
+    if exc.page == "site" and lease.provider.needs_base_url:
+        return INVALID
+    return exc.outcome
 
 
 def next_check_in(key: ApiKey) -> float | None:

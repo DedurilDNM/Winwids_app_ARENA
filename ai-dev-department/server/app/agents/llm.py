@@ -16,8 +16,10 @@ is the caller's problem (no rotation).
 
 from __future__ import annotations
 
+import html
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -37,11 +39,14 @@ _FALLBACK_MODELS = ("claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "
 
 
 class LLMError(Exception):
-    def __init__(self, outcome: str, message: str, *, status: int | None = None, retry_after: float | None = None):
+    def __init__(self, outcome: str, message: str, *, status: int | None = None, retry_after: float | None = None,
+                 page: str | None = None):
         super().__init__(message)
         self.outcome = outcome
         self.status = status
         self.retry_after = retry_after
+        # a web page came instead of an API answer (see page_error): "edge" | "error" | "denied" | "site"
+        self.page = page
 
 
 @dataclass
@@ -134,6 +139,14 @@ def short_reason(outcome: str, status: int | None) -> str:
     return f"{status} · {names.get(outcome, outcome)}" if status else names.get(outcome, outcome)
 
 
+def page_reason(page: str | None, status: int | None) -> str | None:
+    """A key's status line when a web page came instead of the API (see page_error), else None."""
+    code = f"{status} · " if status else ""
+    return {"site": "адрес не API: отвечает веб-страница (нужен адрес API, обычно …/v1)",
+            "denied": f"{code}адрес не пускает этот сервер (веб-страница)",
+            "edge": f"{code}защита сайта не пустила запрос (веб-страница)"}.get(page or "")
+
+
 # ------------------------------------------------------------------ OpenAI-compatible
 
 def _to_openai_messages(system: str, messages: list[dict]) -> list[dict]:
@@ -191,10 +204,80 @@ def _openai_tools(tools: list[dict]) -> list[dict]:
 NOT_AN_API = ("the address answered with a web page, not an API: use the API address from the aggregator's "
               "documentation (it usually ends with /v1), not the address of its site")
 
+# a CDN / firewall in front of an API answers with its own page: a block or a bot check («Just a moment...»)
+_EDGE_SERVERS = ("cloudflare", "ddos-guard", "akamai", "sucuri", "incapsula", "imperva", "stormwall", "qrator")
+_EDGE_WORDS = ("cloudflare", "attention required", "just a moment", "you have been blocked", "cf-error-details",
+               "challenge-platform", "cf-chl", "cf_chl", "ddos-guard", "incapsula", "sucuri", "access denied",
+               "captcha", "are you a robot", "checking your browser", "verify you are human")
+
 
 def _looks_like_page(resp: httpx.Response) -> bool:
     kind = resp.headers.get("content-type", "")
     return "html" in kind or resp.text.lstrip()[:15].lower().startswith(("<!doctype", "<html"))
+
+
+def page_title(text: str) -> str:
+    """The <title> of a page (or its first heading): safe to show, unlike the page itself."""
+    found = re.search(r"<title[^>]*>(.*?)</title>", text, re.I | re.S) or re.search(r"<h1[^>]*>(.*?)</h1>", text, re.I | re.S)
+    if not found:
+        return ""
+    return html.unescape(re.sub(r"<[^>]+>|\s+", " ", found.group(1))).strip()[:90]
+
+
+def edge_name(resp: httpx.Response, text: str = "") -> str:
+    """«Cloudflare» (or another CDN / firewall) when the answer came from one, else ""."""
+    server = resp.headers.get("server", "").lower()
+    low = text.lower()
+    if "cloudflare" in server or "cf-ray" in resp.headers or "cf-mitigated" in resp.headers or "cloudflare" in low:
+        return "Cloudflare"
+    for name in _EDGE_SERVERS[1:]:
+        if name in server or name in low:
+            return {"ddos-guard": "DDoS-Guard", "akamai": "Akamai", "sucuri": "Sucuri", "incapsula": "Imperva",
+                    "imperva": "Imperva", "stormwall": "StormWall", "qrator": "Qrator"}[name]
+    return ""
+
+
+def page_error(resp: httpx.Response, provider_id: str = "", own_address: bool | None = None) -> LLMError | None:
+    """A web page where an API answer was expected, sorted (None when the answer is not a page):
+
+    - "edge": a CDN / firewall in front of the API turned the request away or wants a bot check
+      (Cloudflare «Attention Required!», «Just a moment...»). The key and the address are fine: this
+      server's IP or this request was blocked. Temporary for the key; another provider may take it.
+    - "error": the service's own error page (a proxy in front of it says 502/503/504; a 429 page).
+    - "denied": a 401/403 page from a key's own address (a «custom» aggregator): it does not let us in.
+    - "site": a site, not an API - a wrong base URL (or the service moved its API).
+    The message never carries the page itself, only its title."""
+    if not _looks_like_page(resp):
+        return None
+    status = resp.status_code
+    text = resp.text[:40000]
+    title = page_title(text)
+    cdn = edge_name(resp, text)
+    low = (title + " " + text).lower()
+    if own_address is None:
+        own_address = provider_id == "custom"
+    shown = f" «{title}»" if title else ""
+    marked = bool(resp.headers.get("cf-mitigated")) or any(w in low for w in _EDGE_WORDS)
+    if (resp.headers.get("cf-mitigated") or (status in (403, 429, 503) and (cdn or marked))
+            or (status == 403 and not own_address)):
+        # an API we know (its address is ours, not the user's) answers 403 in JSON; a 403 page is whatever
+        # stands in front of it
+        who = cdn or "the site's firewall"
+        return LLMError(TRANSIENT, f"{who} turned the request away: a web page{shown} (HTTP {status}) instead of the "
+                                   "API - this server's IP or this request is blocked or must pass a bot check; the "
+                                   "key and the address are fine", status=status,
+                        retry_after=_retry_after(resp.headers), page="edge")
+    if status >= 500 or status in (408, 425, 429):
+        outcome, retry = classify(status, "", resp.headers, provider_id)
+        return LLMError(outcome, f"the service answered with an error page{shown} (HTTP {status})", status=status,
+                        retry_after=retry, page="error")
+    if status in (401, 403):
+        return LLMError(INVALID, f"the address does not let this server in: a web page{shown} (HTTP {status}) "
+                                 "instead of the API", status=status, page="denied")
+    if status == 413:  # a proxy in front of the API (nginx: client_max_body_size) says «too large»
+        return LLMError(REQUEST, f"the service turned the request away as too large: a web page{shown} (HTTP 413)",
+                        status=status, page="error")
+    return LLMError(REQUEST, NOT_AN_API, status=status, page="site")
 
 
 def _json(resp: httpx.Response):
@@ -202,8 +285,9 @@ def _json(resp: httpx.Response):
     try:
         return resp.json()
     except ValueError:
-        if _looks_like_page(resp):
-            raise LLMError(REQUEST, NOT_AN_API, status=resp.status_code) from None
+        page = page_error(resp)
+        if page is not None:
+            raise page from None
         raise LLMError(TRANSIENT if not resp.content else REQUEST,
                        f"the service did not answer with JSON (HTTP {resp.status_code})", status=resp.status_code) from None
 
@@ -212,11 +296,22 @@ def _error_message(resp: httpx.Response) -> str:
     try:
         data = resp.json()
     except Exception:
-        return NOT_AN_API if _looks_like_page(resp) else resp.text[:300]
+        page = page_error(resp)
+        return str(page) if page is not None else resp.text[:300]
     err = data.get("error") if isinstance(data, dict) else None
     if isinstance(err, dict):
         return str(err.get("message") or err.get("code") or err)[:300]
     return str(err or data)[:300]
+
+
+def http_error(resp: httpx.Response, provider_id: str = "") -> LLMError:
+    """The LLMError for an HTTP error answer (a web page sorted by page_error, else by status + text)."""
+    page = page_error(resp, provider_id)
+    if page is not None:
+        return page
+    message = _error_message(resp)
+    outcome, retry = classify(resp.status_code, message, resp.headers, provider_id)
+    return LLMError(outcome, message, status=resp.status_code, retry_after=retry)
 
 
 class OpenAICompatible:
@@ -242,11 +337,7 @@ class OpenAICompatible:
         except httpx.HTTPError as exc:
             raise LLMError(TRANSIENT, f"connection: {type(exc).__name__}") from exc
         if resp.status_code >= 400:
-            message = _error_message(resp)
-            outcome, retry = classify(resp.status_code, message, resp.headers, self.provider.id)
-            if message == NOT_AN_API and outcome != TRANSIENT:
-                outcome = REQUEST  # a wrong address is not a bad key
-            raise LLMError(outcome, message, status=resp.status_code, retry_after=retry)
+            raise http_error(resp, self.provider.id)
         data = _json(resp)
         # some aggregators answer 200 with an error object (e.g. an upstream limit)
         if isinstance(data, dict) and data.get("error") and not data.get("choices"):
@@ -303,11 +394,7 @@ class OpenAICompatible:
         except httpx.HTTPError as exc:
             raise LLMError(TRANSIENT, f"connection: {type(exc).__name__}") from exc
         if resp.status_code >= 400:
-            message = _error_message(resp)
-            outcome, retry = classify(resp.status_code, message, resp.headers, self.provider.id)
-            if message == NOT_AN_API and outcome != TRANSIENT:
-                outcome = REQUEST
-            raise LLMError(outcome, message, status=resp.status_code, retry_after=retry)
+            raise http_error(resp, self.provider.id)
         data = _json(resp)  # a 200 web page is not an API either
         if path == "/models" and not (isinstance(data, list) or (isinstance(data, dict) and "data" in data)):
             raise LLMError(REQUEST, "the address answered, but not with a list of models: is it an OpenAI-compatible API?")
@@ -327,8 +414,9 @@ class OpenAICompatible:
         except httpx.HTTPError as exc:
             raise LLMError(TRANSIENT, f"connection: {type(exc).__name__}") from exc
         if resp.status_code >= 400:
-            outcome, retry = classify(resp.status_code, _error_message(resp), resp.headers, self.provider.id)
-            raise LLMError(outcome, "models list failed", status=resp.status_code, retry_after=retry)
+            err = http_error(resp, self.provider.id)
+            raise LLMError(err.outcome, "models list failed" + (f": {err}" if err.page else ""),
+                           status=resp.status_code, retry_after=err.retry_after, page=err.page)
         data = _json(resp)
         items = data.get("data") if isinstance(data, dict) else data
         out: dict[str, dict] = {}

@@ -115,28 +115,31 @@ async def add_key(body: KeyIn, user: Annotated[User, Depends(get_current_user)],
         client = llm.make_client(provider, secret, url)
         try:
             await client.probe(None)
-            return llm.OK, None, ""
+            return llm.OK, None, "", None
         except llm.LLMError as exc:
-            return exc.outcome, exc.status, str(exc)
+            return exc.outcome, exc.status, str(exc), getattr(exc, "page", None)
         finally:
             try:
                 await client.close()
             except Exception:
                 pass
 
-    outcome, code, why = await check(base_url)
-    if provider.needs_base_url and outcome == llm.REQUEST:
+    outcome, code, why, page = await check(base_url)
+    if provider.needs_base_url and (outcome == llm.REQUEST or page == "denied"):
         # a site address instead of the API one: try the usual API paths
         for suffix in ("/v1", "/api/v1"):
             if base_url.endswith(suffix):
                 continue
-            o2, c2, w2 = await check(base_url + suffix)
-            if o2 in (llm.OK, llm.RATE_LIMITED, llm.NO_CREDITS, llm.INVALID):
-                base_url, outcome, code, why = base_url + suffix, o2, c2, w2
+            o2, c2, w2, p2 = await check(base_url + suffix)
+            if o2 in (llm.OK, llm.RATE_LIMITED, llm.NO_CREDITS) or (o2 == llm.INVALID and not p2):
+                base_url, outcome, code, why, page = base_url + suffix, o2, c2, w2, p2
                 break
+    if page == "edge":  # a firewall in front of the API turned this server away: not the key, not the address
+        raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"Could not check the key now: {why}")
     if outcome == llm.INVALID:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, f"The provider did not accept this key ({code})")
-    if why == llm.NOT_AN_API or "not with a list of models" in why:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST,
+                            why if page else f"The provider did not accept this key ({code})")
+    if page == "site" or why == llm.NOT_AN_API or "not with a list of models" in why:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, why)
     if outcome == llm.TRANSIENT or (outcome == llm.REQUEST and code != 404):  # 404: no /models on this service
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, f"Could not check the key now ({code or 'no answer'}); try again")

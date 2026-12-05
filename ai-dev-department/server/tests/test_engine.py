@@ -775,3 +775,194 @@ def test_a_failure_that_stays_is_passed_on(api, monkeypatch):
         assert r.status_code == 400 and len(sent) == 2
     finally:
         proxy.close_access(token)
+
+
+# ------------------------------------------------------------------ a web page instead of the API (2026-12-05)
+# chat 116: «Failed to authenticate. API Error: 403 the address answered with a web page, not an API» - Arena's
+# 403 (a request error for Arena) came as a Cloudflare page; the proxy passed the 403 on and the turn ended.
+
+CF_PAGE = ("<!DOCTYPE html><html><head><title>Attention Required! | Cloudflare</title></head><body>"
+           "<h1>Sorry, you have been blocked</h1><div id='cf-error-details'>Ray ID: 8f00</div></body></html>")
+CF_HEADERS = {"content-type": "text/html; charset=UTF-8", "server": "cloudflare", "cf-ray": "8f00-AMS",
+              "retry-after": "0.01"}
+
+
+def _arena_and_fallback(api, monkeypatch, arena_answer, fallbacks=None, candidates=None):
+    """An Arena key (whose answers come from arena_answer) and an OpenRouter key that works."""
+    _add_key(api, "arena-key-5555", provider="arena")
+    _add_key(api, "sk-or-free-7777", provider="openrouter")
+    seen, events = [], []
+
+    def upstream(request):
+        key = (request.headers.get("x-api-key") or request.headers["authorization"].split()[-1])
+        seen.append((str(request.url), key[-4:]))
+        if key.endswith("5555"):
+            return arena_answer(request)
+        return httpx.Response(200, content=_openai_sse("продолжаю"), headers={"content-type": "text/event-stream"})
+
+    async def emit(agent, event):
+        events.append(event)
+
+    async def no_candidates(user_id):
+        return candidates or []
+
+    monkeypatch.setattr(proxy, "HTTP_TRANSPORT", httpx.MockTransport(upstream))
+    monkeypatch.setattr(proxy, "_candidates", no_candidates)
+    me = api.get("/api/auth/me").json()
+    access = proxy.RunAccess(user_id=me["id"], run_id=116, models={"coding-router-preview": "arena"},
+                             default_provider="arena", emit=emit,
+                             fallbacks={"coding-router-preview": fallbacks or []})
+    return seen, events, proxy.open_access(access)
+
+
+def _arena_key(api):
+    return next(k for k in api.get("/api/keys").json()["keys"] if k["tail"] == "5555")
+
+
+def test_a_firewall_page_moves_the_turn_to_another_model_and_spares_the_key(api, monkeypatch):
+    seen, events, token = _arena_and_fallback(
+        api, monkeypatch, lambda r: httpx.Response(403, text=CF_PAGE, headers=CF_HEADERS),
+        fallbacks=[{"provider": "openrouter", "model": "moonshotai/kimi-k3"}])
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages",
+                     json={"model": "coding-router-preview", "stream": True, "messages": HISTORY})
+        assert r.status_code == 200 and "продолжаю" in r.text  # the turn goes on
+        arena = [u for u, k in seen if k == "5555"]
+        assert arena == ["https://api.arena.ai/v1/messages"] * 2  # one more try, then another model
+        assert seen[-1] == ("https://openrouter.ai/api/v1/chat/completions", "7777")
+        assert events[0]["type"] == "model_switch" and "защита сайта (Cloudflare)" in events[0]["reason"]
+        assert _arena_key(api)["status"] == "available"  # the key is fine
+    finally:
+        proxy.close_access(token)
+
+
+def test_a_firewall_page_with_no_model_left_is_explained_and_never_an_auth_error(api, monkeypatch):
+    seen, events, token = _arena_and_fallback(
+        api, monkeypatch, lambda r: httpx.Response(403, text=CF_PAGE, headers=CF_HEADERS))
+    monkeypatch.setattr(proxy, "_candidates", lambda user_id: _none())
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages",
+                     json={"model": "coding-router-preview", "stream": True, "messages": HISTORY})
+        # 503: Claude Code waits and asks again; a 401/403 would read as «Failed to authenticate»
+        assert r.status_code == 503, r.text
+        text = r.json()["error"]["message"]
+        assert "api.arena.ai не пустил запрос" in text and "Cloudflare" in text and "Attention Required" in text
+        assert "<html" not in text.lower() and "/v1" not in text
+        # one more try; no other model with a free key: Claude Code's own retries (with pauses) take it from here
+        assert len(seen) == 2 and _arena_key(api)["status"] == "available"
+    finally:
+        proxy.close_access(token)
+
+
+async def _none():
+    return []
+
+
+def test_a_challenge_page_is_a_block_whatever_its_status(api, monkeypatch):
+    page = "<html><head><title>Just a moment...</title></head><body>challenge-platform</body></html>"
+    seen, events, token = _arena_and_fallback(
+        api, monkeypatch, lambda r: httpx.Response(403, text=page, headers={
+            "content-type": "text/html", "cf-mitigated": "challenge", "retry-after": "0.01"}),
+        fallbacks=[{"provider": "openrouter", "model": "moonshotai/kimi-k3"}])
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json={"model": "coding-router-preview", "messages": []})
+        assert r.status_code == 200 and events[0]["to"] == "openrouter:moonshotai/kimi-k3"
+    finally:
+        proxy.close_access(token)
+
+
+ARENA_403 = {"type": "error", "error": {"type": "invalid_request_error", "code": "organization_client_restricted",
+                                        "message": "This workspace only accepts requests from approved apps"}}
+
+
+def test_arenas_own_403_moves_to_the_fallback_else_is_a_plain_request_error(api, monkeypatch):
+    seen, events, token = _arena_and_fallback(
+        api, monkeypatch, lambda r: httpx.Response(403, json=ARENA_403),
+        fallbacks=[{"provider": "openrouter", "model": "moonshotai/kimi-k3"}])
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json={"model": "coding-router-preview", "messages": []})
+        assert r.status_code == 200 and events[0]["reason"] == "провайдер отклонил запрос (HTTP 403)"
+        assert len([k for _, k in seen if k == "5555"]) == 1  # no retries of a refusal
+    finally:
+        proxy.close_access(token)
+
+
+def test_arenas_own_403_without_a_fallback_is_not_an_auth_error(api, monkeypatch):
+    seen, events, token = _arena_and_fallback(api, monkeypatch, lambda r: httpx.Response(403, json=ARENA_403))
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json={"model": "coding-router-preview", "messages": []})
+        assert r.status_code == 400 and "approved apps" in r.json()["error"]["message"]
+        assert r.json()["error"]["message"].startswith("arena:coding-router-preview отклонил запрос (HTTP 403)")
+    finally:
+        proxy.close_access(token)
+
+
+def test_a_service_down_behind_its_proxy_hands_the_turn_on(api, monkeypatch):
+    page = "<html><head><title>502 Bad Gateway</title></head><body><center>nginx</center></body></html>"
+    seen, events, token = _arena_and_fallback(
+        api, monkeypatch, lambda r: httpx.Response(502, text=page, headers={"content-type": "text/html",
+                                                                           "server": "nginx", "retry-after": "0.01"}),
+        fallbacks=[{"provider": "openrouter", "model": "moonshotai/kimi-k3"}])
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json={"model": "coding-router-preview", "messages": []})
+        assert r.status_code == 200 and events[0]["reason"] == "сервис не отвечает (HTTP 502)"
+        assert len([k for _, k in seen if k == "5555"]) == 4  # 3 retries first: a 502 often passes
+    finally:
+        proxy.close_access(token)
+
+
+def test_count_tokens_without_a_route_does_not_change_how_the_key_is_spoken_to(api, monkeypatch):
+    def arena(request):
+        if request.url.path.endswith("count_tokens"):
+            return httpx.Response(404, json={"error": {"code": "api_path_not_found", "message": "Not found"}})
+        return httpx.Response(200, content=_sse("ok"), headers={"content-type": "text/event-stream"})
+
+    seen, events, token = _arena_and_fallback(api, monkeypatch, arena)
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages/count_tokens",
+                     json={"model": "coding-router-preview", "messages": [{"role": "user", "content": "hi"}]})
+        assert r.status_code == 200 and r.json()["input_tokens"] > 0
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages",
+                     json={"model": "coding-router-preview", "stream": True, "messages": []})
+        assert r.status_code == 200 and seen[-1][0] == "https://api.arena.ai/v1/messages"  # still Anthropic
+    finally:
+        proxy.close_access(token)
+
+
+def test_a_custom_key_whose_address_is_a_site_leaves_the_pool_and_the_turn_goes_on(api, monkeypatch):
+    seen, events, token = _limited_lead(api, monkeypatch, [{"provider": "openrouter", "model": "moonshotai/kimi-k3"}])
+    site = "<!doctype html><html><head><title>Agg — the best AI site</title></head><body>hi</body></html>"
+    fallback = proxy.HTTP_TRANSPORT
+
+    def upstream(request):
+        key = (request.headers.get("x-api-key") or request.headers["authorization"].split()[-1])
+        if key.endswith("1111"):
+            seen.append((str(request.url), "1111", {}))
+            return httpx.Response(200, text=site, headers={"content-type": "text/html"})
+        return fallback.handle_request(request)
+
+    monkeypatch.setattr(proxy, "HTTP_TRANSPORT", httpx.MockTransport(upstream))
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json={"model": "cc/claude-opus-5-5", "messages": []})
+        assert r.status_code == 200, r.text
+        # Anthropic route first (a site page there: maybe no /v1/messages), then the OpenAI route: a site too
+        assert [u for u, k, _ in seen if k == "1111"] == ["https://agg.example/v1/messages",
+                                                          "https://agg.example/v1/chat/completions"]
+        key = next(k for k in api.get("/api/keys").json()["keys"] if k["tail"] == "1111")
+        assert key["status"] == "invalid" and key["reason"].startswith("адрес не API")
+        assert events[0]["to"] == "openrouter:moonshotai/kimi-k3"
+    finally:
+        proxy.close_access(token)
+
+
+def test_no_usable_key_is_a_clear_request_error_not_an_auth_error(api, monkeypatch):
+    from app.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "ENGINE_AUTO_FALLBACK", False)
+    me = api.get("/api/auth/me").json()
+    token = proxy.open_access(proxy.RunAccess(user_id=me["id"], run_id=9, models={"m": "groq"}, default_provider="groq"))
+    try:
+        r = api.post(f"/api/llm-proxy/{token}/v1/messages", json={"model": "m", "messages": []})
+        assert r.status_code == 400 and r.json()["error"]["message"].startswith("Нет рабочего ключа groq для m: ключей нет")
+    finally:
+        proxy.close_access(token)

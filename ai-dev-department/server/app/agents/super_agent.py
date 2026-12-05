@@ -461,11 +461,60 @@ is not asked anything until the end: decide yourself and note the decision in yo
 (mcp__aidd__WebSearch) for current docs and versions when unsure. Answer in the user's language."""
 
 
+# a step that died on the model API (a firewall turned the requests away, the service is down, every key is
+# limited) runs again after a pause: the user is away for hours and one bad stretch must not fail a part.
+# Not retried: a request the provider rejects as such, a missing key, a full disk, a stop.
+_API_HICCUP = re.compile(r"API Error: (?:408|409|429|5\d\d)\b|overloaded|Connection error|ECONNRESET|socket hang up|"
+                         r"Request timed out|не пустил запрос|сервис не отвечает|did not answer", re.I)
+RETRY_NOTE = ("Your previous attempt at this step was cut off by a failure of the model API, not by your work. "
+              "The folder keeps what you did: check its state first (files, git status/diff) and continue from "
+              "where you stopped; do not start over.\n\n")
+
+
+def api_hiccup(exc: BaseException) -> bool:
+    """Did the step fail because the model API was out for a while (worth a retry later)?"""
+    from app.agents.llm import RATE_LIMITED, TRANSIENT, LLMError
+
+    if isinstance(exc, LLMError):
+        return exc.outcome in (TRANSIENT, RATE_LIMITED)
+    return isinstance(exc, RuntimeError) and not isinstance(exc, PlanError) and bool(_API_HICCUP.search(str(exc)))
+
+
 async def step(ctx: Ctx, *, agent_id: str, role: str, spec: AgentSpec, prompt: str, ws: Path, description: str,
                session_key: str | None = None, skills: list[str] | None = None, read_only: bool = False,
                defer: list | None = None, chat=None, history: list[dict] | None = None) -> str:
     """One agent's turn in a folder: Claude Code (its own conversation, continued under session_key) or
-    the built-in agents. At most SUPER_PARALLEL run at once."""
+    the built-in agents. At most SUPER_PARALLEL run at once. A step the model API cut off runs again after
+    a pause (SUPER_STEP_RETRIES times, SUPER_STEP_RETRY_SECONDS, longer each time)."""
+    tries = max(0, int(_s("SUPER_STEP_RETRIES", 2)))
+    pause = float(_s("SUPER_STEP_RETRY_SECONDS", 120))
+    for attempt in range(tries + 1):
+        try:
+            return await _step_once(ctx, agent_id=agent_id, role=role, spec=spec,
+                                    prompt=(RETRY_NOTE + prompt) if attempt and session_key else prompt, ws=ws,
+                                    description=description, session_key=session_key, skills=skills,
+                                    read_only=read_only, defer=defer, chat=chat, history=history)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if attempt >= tries or not api_hiccup(exc) or ctx.over_time():
+                raise
+            wait = pause * (attempt + 1)
+            logger.warning("Super run %s: step %s (%s) failed on the model API, again in %.0fs: %s",
+                           ctx.run_id, agent_id, description, wait, str(exc)[:300])
+            await ctx.event({"type": "super_retry", "agent": agent_id, "description": description,
+                             "attempt": attempt + 1, "in": int(wait), "error": str(exc)[:300]})
+            until = time.monotonic() + wait
+            while time.monotonic() < until:
+                if not await ctx.st.alive():
+                    raise asyncio.CancelledError("stopped") from exc
+                await asyncio.sleep(min(5.0, max(0.0, until - time.monotonic())))
+    raise RuntimeError("unreachable")  # pragma: no cover
+
+
+async def _step_once(ctx: Ctx, *, agent_id: str, role: str, spec: AgentSpec, prompt: str, ws: Path, description: str,
+                     session_key: str | None = None, skills: list[str] | None = None, read_only: bool = False,
+                     defer: list | None = None, chat=None, history: list[dict] | None = None) -> str:
     from app.agents import department
 
     note = TEAM_NOTE if agent_id != "lead" else ""
