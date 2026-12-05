@@ -70,10 +70,23 @@ TOOLS = [
 ]
 
 
+BASH = {"name": "Bash",
+        "description": "Run a shell command in your Linux sandbox (a container on a separate VM, root, internet), "
+                       "in the project folder (/work). Returns its output and exit code. Install what you need "
+                       "(apt-get, pip, npm). For a service that must keep running use Preview instead.",
+        "inputSchema": {"type": "object", "properties": {
+            "command": {"type": "string", "description": "the bash command"},
+            "timeout": {"type": "number", "description": "seconds, default 120, at most 600"}},
+            "required": ["command"]}}
+if os.environ.get("AIDD_REMOTE_BASH") == "1":
+    TOOLS.append(BASH)
+NAMES = {t["name"] for t in TOOLS}
+
+
 def call_server(tool, args):
     req = urllib.request.Request(f"{URL}/aidd/{tool.lower()}", data=json.dumps(args).encode(),
                                  headers={"content-type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=180) as resp:
+    with urllib.request.urlopen(req, timeout=700 if tool == "Bash" else 180) as resp:
         return json.loads(resp.read() or b"{}")
 
 
@@ -87,7 +100,7 @@ def handle(msg):
     if method == "tools/call":
         params = msg.get("params") or {}
         name, args = params.get("name"), params.get("arguments") or {}
-        if name not in ("SendFile", "Screenshot", "WebSearch", "Preview"):
+        if name not in NAMES:
             return {"content": [{"type": "text", "text": f"unknown tool {name}"}], "isError": True}
         try:
             out = call_server(name, args)

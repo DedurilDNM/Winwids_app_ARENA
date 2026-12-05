@@ -32,6 +32,7 @@ os.environ["ENGINE"] = "native"  # the built-in agents unless a test picks Claud
 os.environ["BROWSER_ENABLED"] = "true"  # the browser tests use a fake Camoufox
 os.environ["RADAR_ENABLED"] = "false"  # no network: test_radar drives the radar with a fake transport
 os.environ["RADAR_FILE"] = str(_TMP / "radar.json")
+os.environ["SANDBOX_VM_KEYS"] = str(_TMP / "sandbox-keys.json")  # none: sandboxes stay local (test_sandbox_vm)
 
 os.environ["TEST_DB_PATH"] = str(_TMP / "test.db")
 

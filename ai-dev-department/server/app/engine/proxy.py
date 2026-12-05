@@ -736,6 +736,23 @@ async def websearch(token: str, request: Request) -> dict:
     return {"text": out.text(), "is_error": not out.ok}
 
 
+@router.post("/{token}/aidd/bash")
+async def bash(token: str, request: Request) -> dict:
+    """A command in the workspace's sandbox (a container on a sandbox VM; app/sandbox_vm/remote.py)."""
+    access = _access(token)
+    args = await request.json()
+    from app.agents.tools import ToolContext, ToolError, _bash
+    from app.config import get_settings
+
+    ctx = ToolContext(workspace=access.workspace, sandbox=str(get_settings().AGENT_BASH_SANDBOX))
+    try:
+        text = await _bash(ctx, {"command": args.get("command"), "timeout": args.get("timeout") or 120})
+    except ToolError as exc:
+        return {"text": str(exc), "is_error": True}
+    failed = text.rstrip().endswith("]") and ("[exit code " in text[-40:] or "[timed out after" in text[-80:])
+    return {"text": text, "is_error": failed}
+
+
 @router.post("/{token}/aidd/preview")
 async def preview(token: str, request: Request) -> dict:
     """Start (or restart, or stop) the live preview of a service the agent built: a command that listens

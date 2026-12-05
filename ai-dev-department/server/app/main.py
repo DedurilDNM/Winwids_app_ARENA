@@ -38,6 +38,7 @@ from app.api import previews as previews_api
 from app.engine import proxy as engine_proxy
 from app.api import department as department_api
 from app.api import kaggle as kaggle_api
+from app.api import sandbox_vms as sandbox_vms_api
 from app.api import keys as keys_api
 from app.api import probe as probe_api
 from app.api import projects as projects_api
@@ -290,6 +291,10 @@ async def lifespan(app: FastAPI):
     from app.agents import preview as previews
 
     previews_task = asyncio.create_task(previews.reap_forever())  # idle live previews stop by themselves
+    from app.sandbox_vm import pool as sandbox_vms
+
+    # sandbox VMs (sbxNN): kept awake, the agent installed, while /etc/aidd/sandbox-keys.json exists
+    sandbox_vms_task = asyncio.create_task(sandbox_vms.keep_awake_forever())
     runs_task = None
     if runs_to_resume:
         runs_task = asyncio.create_task(department.resume_later(runs_to_resume, settings.AUTO_RESUME_DELAY_SECONDS))
@@ -305,6 +310,7 @@ async def lifespan(app: FastAPI):
     if radar_task is not None:
         radar_task.cancel()
     previews_task.cancel()
+    sandbox_vms_task.cancel()
     try:
         await previews.shutdown()
     except Exception:
@@ -352,6 +358,7 @@ app.include_router(probe_api.router)
 app.include_router(calibrate_api.router)
 app.include_router(keys_api.router)
 app.include_router(kaggle_api.router)
+app.include_router(sandbox_vms_api.router)
 app.include_router(radar_api.router)
 app.include_router(search_api.router)
 app.include_router(department_api.router)
