@@ -50,6 +50,7 @@ class Fake:
     calls: list[dict] = []
     reviews: dict[str, int] = {}
     seen_a_in_b: list[str] = []
+    boom_b = 0  # executors of part B fail this many times (the disk is full)
 
     def __init__(self, provider, secret, base_url):
         pass
@@ -72,6 +73,9 @@ class Fake:
         if kind == "PLANNING":
             return _text("План: два модуля, B делают два варианта.\n```json\n" + json.dumps(PLAN) + "\n```")
         if kind.startswith("EXECUTOR"):
+            if Fake.boom_b and not ("part A" in kind or "of part A" in prompt[:60]):
+                Fake.boom_b -= 1
+                raise OSError(28, "No space left on device")
             if "part A" in kind or "of part A" in prompt[:60]:
                 if turn == 0:
                     return _tools(_call("Write", path="a.py", content="A = 1\n"))
@@ -121,7 +125,7 @@ def api(monkeypatch, tmp_path):
     for mod in (department, skills_mod, sbx, super_agent, pv):
         monkeypatch.setattr(mod, "DATA_DIR", data)
     monkeypatch.setattr(llm, "CLIENT_FACTORY", Fake)
-    Fake.calls, Fake.reviews, Fake.seen_a_in_b = [], {}, []
+    Fake.calls, Fake.reviews, Fake.seen_a_in_b, Fake.boom_b = [], {}, [], 0
     with TestClient(app) as client:
         token = client.post("/api/auth/login", json={"email": "admin@local", "password": "admin-test-pass"}).json()[
             "access_token"]
@@ -222,6 +226,101 @@ def test_plan_approve_build_review_judge_merge_report(api):
     assert chat["turns"][3]["phase"] == "execute" and chat["turns"][3]["status"] == "done", chat["turns"][3]
 
 
+def _approved(api, prompt="Сделай два модуля"):
+    chat_id = api.post("/api/chats", json={"prompt": prompt, "mode": "super"}).json()["id"]
+    t1 = _idle(api, chat_id)["turns"][0]
+    assert api.post(f"/api/chats/{chat_id}/super/approve", json={"run_id": t1["id"]}).status_code == 201
+    return chat_id, _idle(api, chat_id)
+
+
+def _kinds(calls):
+    return [c["kind"].split()[0] for c in calls]
+
+
+def test_a_failed_team_turn_goes_on_where_it_stopped(api, monkeypatch):
+    """The disk filled up while part B was merged: the turn failed. «продолжай» goes on with that turn -
+    no new plan, A is not built again, B's accepted variant (judged already) is merged, then the check."""
+    real_commit = sbx.LocalSandbox.commit
+    full = {"left": 1}
+
+    def commit(self, message):
+        if message.startswith("part B") and full["left"]:
+            full["left"] -= 1
+            raise OSError(28, "No space left on device")
+        return real_commit(self, message)
+
+    monkeypatch.setattr(sbx.LocalSandbox, "commit", commit)
+    chat_id, chat = _approved(api)
+    t2 = chat["turns"][1]
+    assert t2["status"] == "failed" and "No space left" in t2["error"]
+    assert chat["super_continue"] == t2["id"]  # the UI shows «Продолжить» on it
+    assert (sbx.chat_root(chat_id) / f"run-{t2['id']}" / "main").is_dir()  # its copies wait for the next turn
+    before = len(Fake.calls)
+
+    r = api.post(f"/api/chats/{chat_id}/messages", json={"prompt": "продолжай", "mode": "super"})
+    assert r.status_code == 201
+    chat = _idle(api, chat_id)
+    t3 = chat["turns"][2]
+    assert t3["phase"] == "continue" and t3["status"] == "done", t3
+    again = _kinds(Fake.calls[before:])
+    assert "PLANNING" not in again and "EXECUTOR" not in again and "JUDGE" not in again, again
+    assert again.count("FINAL") == 1 and again[-1] == "FINISH"
+    ws = Path(department.DATA_DIR) / "workspaces" / f"chat-{chat_id}"
+    assert (ws / "a.py").read_text() == "A = 2\n" and (ws / "b.py").read_text() == "B = 'two'\n"
+    events = _events(api, chat_id, t3["id"])
+    cont = next(e["data"] for e in events if e["type"] == "super_phase" and e["data"]["phase"] == "continue")
+    assert cont["done"] == ["A"] and cont["redo"] == ["B"]
+    parts = [(e["data"]["part"], e["data"]["status"], e["data"].get("carried")) for e in events if e["type"] == "super_part"]
+    assert parts[0] == ("A", "merged", True) and ("B", "merged", None) in parts
+    report = next(e["data"] for e in events if e["type"] == "super_report")
+    assert [p["status"] for p in report["parts"]] == ["merged", "merged"]
+    assert [(e["data"]["path"]) for e in events if e["type"] == "attachment"] == ["a.py"]  # A's file, once
+    assert chat["super_continue"] is None
+    assert not (sbx.chat_root(chat_id) / f"run-{t2['id']}").exists()  # finished: the copies are gone
+    assert api.post(f"/api/chats/{chat_id}/super/continue").status_code == 409
+
+
+def test_parts_left_unbuilt_are_built_by_continue_even_after_a_new_plan(api):
+    """Both variants of B failed, the turn reported A only. A new plan in between does not matter:
+    «Продолжить» (or «продолжай») goes on with the team's work - B is built, A stays."""
+    Fake.boom_b = 2
+    chat_id, chat = _approved(api)
+    t2 = chat["turns"][1]
+    assert t2["status"] == "done" and chat["super_continue"] == t2["id"]
+    report = next(e["data"] for e in _events(api, chat_id, t2["id"]) if e["type"] == "super_report")
+    assert [p["status"] for p in report["parts"]] == ["merged", "failed"]
+
+    api.post(f"/api/chats/{chat_id}/messages", json={"prompt": "А может сделать иначе?", "mode": "super"})
+    chat = _idle(api, chat_id)
+    assert chat["turns"][2]["phase"] == "plan" and chat["super_continue"] == t2["id"]
+    before = len(Fake.calls)
+    r = api.post(f"/api/chats/{chat_id}/super/continue")
+    assert r.status_code == 201, r.text
+    chat = _idle(api, chat_id)
+    t4 = chat["turns"][3]
+    assert t4["phase"] == "continue" and t4["status"] == "done", t4
+    assert t4["prompt"].startswith("Продолжай")
+    again = Fake.calls[before:]
+    builds = [c for c in again if c["kind"].startswith("EXECUTOR")]
+    assert builds and all("of part A" not in c["prompt"][:60] and "part A" not in c["kind"] for c in builds)
+    assert "PLANNING" not in _kinds(again)
+    ws = Path(department.DATA_DIR) / "workspaces" / f"chat-{chat_id}"
+    assert (ws / "a.py").read_text() == "A = 2\n" and (ws / "b.py").read_text() == "B = 'two'\n"
+    report = next(e["data"] for e in _events(api, chat_id, t4["id"]) if e["type"] == "super_report")
+    assert [p["status"] for p in report["parts"]] == ["merged", "merged"]
+    assert chat["super_continue"] is None
+    # nothing stopped any more: «продолжай» is a new message for the planner again
+    api.post(f"/api/chats/{chat_id}/messages", json={"prompt": "продолжай", "mode": "super"})
+    assert _idle(api, chat_id)["turns"][4]["phase"] == "plan"
+
+
+def test_continue_words():
+    yes = ["продолжай", "Продолжи, пожалуйста", "давай дальше", "continue", "ок", "ещё раз", "retry"]
+    no = ["Сделай теперь отчёт в PDF", "продолжай, но сначала перепиши всё на Go и добавь авторизацию через OAuth для трёх провайдеров"]
+    assert all(super_agent.is_continue(x) for x in yes)
+    assert not any(super_agent.is_continue(x) for x in no)
+
+
 def test_a_reply_to_the_plan_revises_it(api):
     chat_id = api.post("/api/chats", json={"prompt": "Сделай модуль", "mode": "super"}).json()["id"]
     _idle(api, chat_id)
@@ -270,6 +369,13 @@ def test_the_team_takes_the_strongest_other_model_for_the_second_variant():
     assert (team.builder.provider, team.builder.model) == ("arena", "coding-router-preview")  # strongest builds
     assert team.alt.model == "anthropic/claude-opus-5"  # the other vendor's strongest
     assert super_agent.pick_team({"Orchestrator": lead}, lead).alt is None
+
+    # Groq's free tier (ENGINE_PROVIDER_TOKEN_CAPS groq:12000) cannot take a team-sized request; a model
+    # whose keys are all in limit is not taken either
+    specs["Reviewer"] = AgentSpec(role="Reviewer", provider="groq", model="openai/gpt-oss-120b-claude-opus-6")
+    assert super_agent.pick_team(specs, lead).alt.model == "anthropic/claude-opus-5"
+    busy = super_agent.pick_team(specs, lead, usable=lambda p, m: m != "anthropic/claude-opus-5")
+    assert busy.alt.model == "qwen/qwen3-coder-480b"
 
 
 # ------------------------------------------------------------------ sandboxes

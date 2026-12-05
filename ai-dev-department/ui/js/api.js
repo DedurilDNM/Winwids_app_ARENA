@@ -199,6 +199,7 @@ export const api = {
   openChatPr: (id) => request("POST", `/api/chats/${id}/pr`),
   stopChat: (id) => request("POST", `/api/chats/${id}/stop`),
   approvePlan: (id, runId) => request("POST", `/api/chats/${id}/super/approve`, { run_id: runId }),
+  continueSuper: (id) => request("POST", `/api/chats/${id}/super/continue`),
   appLink: (id) => request("POST", `/api/chats/${id}/app-link`),
   appStatus: (id) => request("GET", `/api/chats/${id}/app-status`),
   appStop: (id) => request("POST", `/api/chats/${id}/app-stop`),

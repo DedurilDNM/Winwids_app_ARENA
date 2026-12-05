@@ -6,6 +6,7 @@ POST   /api/chats                          {prompt, mode?, model?, effort?, repo
 GET    /api/chats/{id}                     -> chat + turns (prompt, status, result, agents, todos, changes)
 POST   /api/chats/{id}/messages            {prompt, mode?, model?} -> a new turn (the department sees the chat)
 POST   /api/chats/{id}/super/approve           {run_id?} -> the approved «Super agent» plan starts (a new turn)
+POST   /api/chats/{id}/super/continue          -> the stopped «Super agent» work goes on from where it stopped
 POST   /api/chats/{id}/stop
 PATCH  /api/chats/{id}                     {title}
 DELETE /api/chats/{id}
@@ -167,12 +168,17 @@ def _check(body: MessageIn) -> tuple[str, str | None]:
 
 
 async def _super_phase(db: AsyncSession, chat: Chat, prompt: str) -> str:
-    """A «Super agent» message: «ок / утверждаю / go» right after a plan approves it; anything else plans
+    """A «Super agent» message: «ок / утверждаю / go» right after a plan approves it; «продолжай» (or «ок»)
+    when the team's work stopped (failed, stopped, parts left) goes on from there; anything else plans
     (or revises the plan)."""
     from app.agents import super_agent
 
-    if chat.id and super_agent.is_approval(prompt) and await _pending_plan(db, chat.id) is not None:
+    if not chat.id:
+        return "plan"
+    if super_agent.is_approval(prompt) and await _pending_plan(db, chat.id) is not None:
         return "execute"
+    if super_agent.is_continue(prompt) and await super_agent.continuable(db, chat.id) is not None:
+        return "continue"
     return "plan"
 
 
@@ -295,11 +301,17 @@ async def get_chat(chat_id: int, user: Annotated[User, Depends(get_current_user)
     for e in events:
         by_run.setdefault(e.run_id, []).append(e)
     ahead = await asyncio.to_thread(_ahead, chat) if chat.repo else 0
+    stopped = None  # a «Super agent» team turn that can go on («Продолжить» on it)
+    if any(r.mode == "super" for r in runs) and _chat_status(runs) != "running":
+        from app.agents import super_agent
+
+        prev = await super_agent.continuable(db, chat.id)
+        stopped = prev.id if prev is not None else None
     return {"id": chat.id, "title": chat.title, "status": _chat_status(runs), "created_at": _iso(chat.created_at),
             "repo": chat.repo, "branch": chat.branch, "base_branch": chat.base_branch, "pr_url": chat.pr_url,
             "ahead": ahead,
             "updated_at": _iso(chat.updated_at), "turns": [_turn(r, by_run.get(r.id, [])) for r in runs],
-            "last_event": events[-1].id if events else 0}
+            "super_continue": stopped, "last_event": events[-1].id if events else 0}
 
 
 @router.post("/{chat_id}/messages", status_code=status.HTTP_201_CREATED)
@@ -333,6 +345,23 @@ async def approve_plan(chat_id: int, body: ApproveIn, user: Annotated[User, Depe
     prompt = "Утверждаю план." + (f"\n\n{body.note.strip()}" if body.note.strip() else "")
     msg = MessageIn(prompt=prompt, mode="super", model=plan_run.model, effort=plan_run.effort)
     run = await _start_turn(db, user, chat, msg, phase="execute")
+    return {"run_id": run.id}
+
+
+@router.post("/{chat_id}/super/continue", status_code=status.HTTP_201_CREATED)
+async def continue_super(chat_id: int, user: Annotated[User, Depends(get_current_user)],
+                         db: Annotated[AsyncSession, Depends(get_db)]) -> dict:
+    """«Продолжить»: the team's stopped work goes on from where it stopped (a new turn, phase continue)."""
+    from app.agents import super_agent
+
+    chat = await _own(db, user, chat_id)
+    if _chat_status(await _runs(db, chat.id)) == "running":
+        raise HTTPException(status.HTTP_409_CONFLICT, "The department is still working on this chat: wait or stop it")
+    prev = await super_agent.continuable(db, chat.id)
+    if prev is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Nothing to continue in this chat: the team's work is finished")
+    msg = MessageIn(prompt="Продолжай с места остановки.", mode="super", model=prev.model, effort=prev.effort)
+    run = await _start_turn(db, user, chat, msg, phase="continue")
     return {"run_id": run.id}
 
 
