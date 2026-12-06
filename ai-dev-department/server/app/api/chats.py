@@ -183,8 +183,9 @@ async def _super_phase(db: AsyncSession, chat: Chat, prompt: str) -> str:
 
 
 async def _pending_plan(db: AsyncSession, chat_id: int) -> AgentRun | None:
-    """The chat's last turn when it is a finished «Super agent» plan waiting for approval."""
-    last = (await db.execute(select(AgentRun).where(AgentRun.chat_id == chat_id)
+    """The chat's last «Super agent» turn when it is a finished plan waiting for approval. Turns in other
+    modes after it (single, plan, department) do not cancel it: «ок» in «Super agent» still approves it."""
+    last = (await db.execute(select(AgentRun).where(AgentRun.chat_id == chat_id, AgentRun.mode == "super")
                              .order_by(AgentRun.id.desc()).limit(1))).scalar()
     if last is None or last.mode != "super" or (last.phase or "plan") != "plan" or last.status != "done":
         return None
