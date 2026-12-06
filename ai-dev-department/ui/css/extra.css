@@ -250,3 +250,10 @@ a.btn:hover { text-decoration: none; }
 .sp-issues.fixed { opacity: .5; }
 .sp-issues.fixed li { text-decoration: line-through; }
 .sp-continue { border: 1px solid var(--border); border-radius: var(--r-md, 10px); margin-top: var(--s2); }
+/* drag and drop of files onto a session page */
+.drop-zone { position: fixed; inset: 0; z-index: 85; pointer-events: none; padding: 12px; background: color-mix(in srgb, var(--bg) 70%, transparent); animation: fade-in var(--t-fast) var(--ease-out); }
+.drop-zone[hidden] { display: none; }
+.drop-in { height: 100%; border: 2px dashed var(--text-faint); border-radius: var(--r-lg); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; text-align: center; color: var(--text); }
+.drop-in .icon { width: 32px; height: 32px; color: var(--text-muted); }
+.drop-in .t { font-size: var(--fs-md, 15px); font-weight: 600; }
+.drop-in .muted { font-size: var(--fs-sm); }

@@ -14,6 +14,8 @@ export const EFFORTS = [["auto", "Авто", "как в настройках р�
 
 const LONG_PASTE = 15000; // characters: a paste this long is attached as a file
 const MAX_MESSAGE = 45000; // the server takes up to 50 000 characters in a message
+const MAX_FILES = 10; // as the server: at most 10 files in a message…
+const MAX_FILE_SIZE = 25 * 1024 * 1024; // …of up to 25 MB each
 let modelsCache = null;
 export async function allModels(force = false) {
   if (!force && modelsCache && Date.now() - modelsCache.at < 5 * 60 * 1000) return modelsCache.data;
@@ -134,13 +136,34 @@ export function composer(opts) {
       if (!running) send();
     }
   });
-  picker.addEventListener("change", () => { files = [...files, ...picker.files].slice(0, 10); picker.value = ""; paintFiles(); paintSend(); });
+  /** Adds files from the picker, a drop or a paste, within the server's limits; says what was left out. */
+  function addFiles(list) {
+    const big = [];
+    let over = 0;
+    for (const f of list) {
+      if (f.size > MAX_FILE_SIZE) { big.push(f.name); continue; }
+      if (files.length >= MAX_FILES) { over += 1; continue; }
+      files.push(f);
+    }
+    if (big.length) toast(t("Больше 25 МБ, не приложено: {names}", { names: big.join(", ") }), { error: true });
+    if (over) toast(t("Можно приложить не больше {n} файлов", { n: MAX_FILES }), { error: true });
+    paintFiles();
+    paintSend();
+  }
+  picker.addEventListener("change", () => { addFiles([...picker.files]); picker.value = ""; });
   // a long pasted text becomes an attached .txt (as in Claude): the agents read it as a file,
   // and a message stays within the server's limit
   const textFile = (text) => new File([text], `${t("Вставленный текст")} ${files.length + 1}.txt`, { type: "text/plain" });
   ta.addEventListener("paste", (e) => {
+    const pasted = [...(e.clipboardData?.files || [])];
+    if (pasted.length) { // a screenshot or files copied in the file manager
+      e.preventDefault();
+      addFiles(pasted.map((f, i) => (/^image\.\w+$/.test(f.name) && f.type.startsWith("image/")
+        ? new File([f], `${t("Скриншот")} ${files.length + i + 1}.${f.name.split(".").pop()}`, { type: f.type }) : f)));
+      return;
+    }
     const text = e.clipboardData?.getData("text/plain") || "";
-    if (text.length < LONG_PASTE || files.length >= 10) return;
+    if (text.length < LONG_PASTE || files.length >= MAX_FILES) return;
     e.preventDefault();
     files = [...files, textFile(text)];
     paintFiles();
@@ -148,9 +171,55 @@ export function composer(opts) {
     toast(t("Длинный текст приложен файлом"));
   });
 
+  // drag and drop: files dropped anywhere on the page while this message box is on it are attached.
+  // The listeners are on the window and go away by themselves once the box is gone.
+  const zone = h(`<div class="drop-zone" hidden data-testid="drop-zone"><div class="drop-in">${ic("upload")}<div class="t">${esc(t("Отпустите, чтобы приложить файлы"))}</div><div class="muted">${esc(t("до {n} файлов, до 25 МБ каждый", { n: MAX_FILES }))}</div></div></div>`);
+  let depth = 0;
+  let hideTimer = 0;
+  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+  const hide = () => { depth = 0; zone.hidden = true; clearTimeout(hideTimer); };
+  const dnd = {
+    dragenter: (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth += 1;
+      if (!zone.isConnected) document.body.appendChild(zone);
+      zone.hidden = false;
+    },
+    dragover: (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "copy";
+      zone.hidden = false;
+      clearTimeout(hideTimer); // a drag that left the window without dragleave (Safari): hide after a pause
+      hideTimer = setTimeout(hide, 400);
+    },
+    dragleave: (e) => { if (!hasFiles(e)) return; depth -= 1; if (depth <= 0) hide(); },
+    drop: (e) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault(); // or the browser opens the file instead of the page
+      hide();
+      const items = [...(e.dataTransfer.items || [])];
+      const dirs = items.filter((it) => it.kind === "file" && it.webkitGetAsEntry?.()?.isDirectory).length;
+      const list = [...e.dataTransfer.files].filter((f, i) => !(items[i]?.webkitGetAsEntry?.()?.isDirectory));
+      if (dirs) toast(t("Папки не прикладываются: перетащите сами файлы"), { error: true });
+      if (list.length) { addFiles(list); if (!matchMedia("(hover: none)").matches) ta.focus(); }
+    },
+  };
+  const onDnd = (e) => {
+    if (!el.isConnected) { // the view was closed: stop listening
+      for (const k of Object.keys(dnd)) removeEventListener(k, onDnd, true);
+      hide();
+      zone.remove();
+      return;
+    }
+    dnd[e.type](e);
+  };
+  for (const k of Object.keys(dnd)) addEventListener(k, onDnd, true);
+
   function paintFiles() {
     attChips.hidden = !files.length;
-    attChips.innerHTML = files.map((f, i) => `<span class="fchip">${ic("file", "icon--sm")}<span class="t">${esc(f.name)}</span><span class="muted">${esc(sizeText(f.size))}</span><button type="button" class="x" data-unfile="${i}" aria-label="${esc(t("Убрать"))}">${ic("x", "icon--xs")}</button></span>`).join("");
+    attChips.innerHTML = files.map((f, i) => `<span class="fchip" data-testid="att-chip">${ic(f.type?.startsWith("image/") ? "image" : "file", "icon--sm")}<span class="t">${esc(f.name)}</span><span class="muted">${esc(sizeText(f.size))}</span><button type="button" class="x" data-unfile="${i}" aria-label="${esc(t("Убрать"))}">${ic("x", "icon--xs")}</button></span>`).join("");
   }
 
   function paintSend() {
@@ -289,7 +358,7 @@ export function composer(opts) {
     let prompt = ta.value.trim();
     if ((!prompt && !files.length) || busy || running) return;
     if (prompt.length > MAX_MESSAGE) { // typed or dropped in another way: send the text as a file
-      files = [...files, textFile(prompt)].slice(0, 10);
+      files = [...files, textFile(prompt)].slice(0, MAX_FILES);
       prompt = t("Текст задачи — в приложенном файле.");
     }
     if (!prompt) prompt = t("Посмотри приложенные файлы.");
