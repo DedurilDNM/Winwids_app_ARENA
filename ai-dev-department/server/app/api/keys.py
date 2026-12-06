@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agents import llm
 from app.agents.keypool import key_pool, next_check_in
 from app.agents.providers import PROVIDERS, get_provider, public_list
+from app.config import get_settings
 from app.deps import get_current_user, get_db
 from app.models import ApiKey, User, utcnow
 from app.security import decrypt_str, encrypt_str
@@ -235,7 +236,11 @@ async def models(provider: Annotated[str, Query()], user: Annotated[User, Depend
         index = await key_pool.custom_index(user.id)
         if not index:
             return {"provider": provider, "models": [], "note": "no key"}
-        groups = [{"base": b, "host": b.split("//")[-1].split("/")[0], "models": m} for b, m in index.items()]
+        from app.agents import paid
+
+        groups = [{"base": b, "host": b.split("//")[-1].split("/")[0],
+                   "models": [x for x in m if not (paid.free_only() and paid.is_paid("custom", x, base_url=b))]}
+                  for b, m in index.items()]
         if not any(g["models"] for g in groups):
             raise HTTPException(status.HTTP_502_BAD_GATEWAY, "Could not list models of the custom aggregators")
         return {"provider": provider, "models": sorted({x for g in groups for x in g["models"]}), "groups": groups}
@@ -250,9 +255,14 @@ async def models(provider: Annotated[str, Query()], user: Annotated[User, Depend
     for key in sorted(keys, key=lambda k: k.status != "available"):
         client = llm.make_client(prov, decrypt_str(key.key_encrypted), key.base_url)
         try:
-            names = await client.models()
+            from app.agents import paid
+
+            metas, hidden = paid.keep(provider, await client.models_meta())  # free models only
+            names = [m["id"] for m in metas]
+            if provider == "arena" and not get_settings().ARENA_DIRECT_MODELS:
+                names = [n for n in names if n == prov.default_model] or [prov.default_model]
             _MODELS_CACHE[(user.id, provider)] = (time.monotonic(), names)
-            return {"provider": provider, "models": names}
+            return {"provider": provider, "models": names, **({"hidden_paid": hidden} if hidden else {})}
         except llm.LLMError as exc:
             last_error = exc
         finally:

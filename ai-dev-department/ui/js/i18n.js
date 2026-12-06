@@ -218,6 +218,8 @@ const EN = {
   "Шаг «{s}» прервал сбой API модели — повторю через {n} с": "Step «{s}» was cut off by a model API failure — retrying in {n} s",
   "Сервер перезапускался — продолжаю с места остановки": "The server restarted — continuing where it stopped",
   "Все ключи {p} заняты или в лимите — жду свободный": "Every {p} key is busy or limited — waiting for a free one",
+  "Все ключи {p} заняты другими запросами — жду свободный": "Every {p} key is busy with other requests — waiting for a free one",
+  "Все ключи {p} в лимите — жду, пока какой-нибудь освободится": "Every {p} key is limited — waiting for one to come back",
   "Роли ещё не настроены — подбираю самые сильные доступные модели…": "The roles are not set up yet — picking the strongest available models…",
   "Модели": "Models",
   "Ход прерван: {e}": "The turn failed: {e}",

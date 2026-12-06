@@ -47,6 +47,7 @@ class LLMError(Exception):
         self.retry_after = retry_after
         # a web page came instead of an API answer (see page_error): "edge" | "error" | "denied" | "site"
         self.page = page
+        self.busy = False  # the key pool's keys were only busy (calls in flight), none limited
 
 
 @dataclass
@@ -439,7 +440,8 @@ class OpenAICompatible:
                 "context_length")
             kind = str(m.get("type") or (m.get("architecture") or {}).get("modality") or "")
             out[str(m["id"])] = {"id": str(m["id"]), "price_out": price, "context": int(context) if context else None,
-                                 "tools": tools, "kind": kind}
+                                 "tools": tools, "kind": kind,
+                                 "label": str(m.get("display_name") or m.get("name") or "")[:200]}
         return sorted(out.values(), key=lambda x: x["id"])
 
     async def models(self) -> list[str]:
