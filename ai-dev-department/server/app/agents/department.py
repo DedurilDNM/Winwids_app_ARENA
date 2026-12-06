@@ -425,14 +425,15 @@ async def _close_turn(run_id: int, chat_id: int | None, ws: Path, prompt: str, s
 
 
 async def last_plan(chat_id: int | None, before_run: int) -> dict | None:
-    """The «Super agent» plan of the chat's turn right before this one (the plan the user answers or
-    approves), or None."""
+    """The plan of the chat's last «Super agent» turn before this one, when that turn was a plan (the plan
+    the user answers or approves; turns in other modes in between do not matter), or None."""
     if not chat_id:
         return None
     from app.db import SessionLocal
 
     async with SessionLocal() as db:
-        prev = (await db.execute(select(AgentRun).where(AgentRun.chat_id == chat_id, AgentRun.id < before_run)
+        prev = (await db.execute(select(AgentRun).where(AgentRun.chat_id == chat_id, AgentRun.id < before_run,
+                                                        AgentRun.mode == "super")
                                  .order_by(AgentRun.id.desc()).limit(1))).scalar()
         if prev is None or prev.mode != "super" or (prev.phase or "plan") != "plan":
             return None

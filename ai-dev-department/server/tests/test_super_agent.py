@@ -714,3 +714,21 @@ def test_a_request_error_or_a_stop_is_not_retried(tmp_path, monkeypatch):
     with pytest.raises(aio.CancelledError):
         aio.run(super_agent.step(_ctx(tmp_path), agent_id="r", role="Reviewer", spec=None, prompt="p", ws=tmp_path,
                                  description="Ревью"))
+
+
+def test_a_plan_is_still_approved_after_turns_in_other_modes(api):
+    """Plan in «Super agent», a few single turns («сделай» - they answered «I only see the plan»), then «ок» in
+    «Super agent»: the plan goes to the team, it is not planned again (chat of 2026-12-06)."""
+    chat_id = api.post("/api/chats", json={"prompt": "Сделай два модуля", "mode": "super"}).json()["id"]
+    plan_turn = _idle(api, chat_id)["turns"][0]
+    api.post(f"/api/chats/{chat_id}/messages", json={"prompt": "что в плане?", "mode": "single"})
+    _idle(api, chat_id)
+    planned = len([c for c in Fake.calls if c["kind"] == "PLANNING"])
+    r = api.post(f"/api/chats/{chat_id}/messages", json={"prompt": "ок", "mode": "super"})
+    assert r.status_code == 201, r.text
+    chat = _idle(api, chat_id)
+    t3 = chat["turns"][2]
+    assert t3["phase"] == "execute" and t3["status"] == "done", t3
+    assert len([c for c in Fake.calls if c["kind"] == "PLANNING"]) == planned  # not planned again
+    r = api.post(f"/api/chats/{chat_id}/super/approve", json={"run_id": plan_turn["id"]})
+    assert r.status_code == 409  # approved once: the team turn came after it

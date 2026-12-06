@@ -227,7 +227,7 @@ class Turn {
     }
   }
 
-  // the plan's «Утвердить»: only on the chat's last turn, when it is a finished plan and nothing runs
+  // the plan's «Утвердить»: on the chat's last «Super agent» turn, when it is a finished plan and nothing runs
   setApprove(state) { this.approveState = state; this.paintApprove(); }
 
   paintApprove() {
@@ -676,7 +676,8 @@ export async function renderChat(view, ctx, chatId) {
     running = chat.status === "running";
     chat.turns.forEach((td) => turns.get(td.id)?.setContinue(!running && chat.super_continue === td.id));
     chat.turns.forEach((td, i) => {
-      const next = chat.turns[i + 1];
+      // the next «Super agent» turn: turns in other modes after a plan leave it waiting for approval
+      const next = chat.turns.slice(i + 1).find((x) => x.mode === "super");
       const plan = td.mode === "super" && (td.phase || "plan") === "plan";
       turns.get(td.id)?.setApprove(!plan ? "old" : next ? (next.mode === "super" && next.phase === "execute" ? "approved" : "old")
         : td.status === "done" && !running ? "approve" : "old");
