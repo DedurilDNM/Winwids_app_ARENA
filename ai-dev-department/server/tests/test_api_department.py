@@ -143,7 +143,11 @@ def test_the_lead_gives_work_to_parallel_sub_agents_and_keys_rotate(api):
     rotation = next(e for e in events if e["type"] == "key_rotation")
     assert rotation["data"]["from_tail"] == "1111" and rotation["data"]["to_tail"] == "2222"
     keys = {k["tail"]: k for k in api.get("/api/keys").json()["keys"]}
-    assert keys["1111"]["status"] == "limited" and keys["2222"]["status"] == "available"
+    # Groq counts limits per model: m-1 waits on key 1111, the key itself stays in the pool for other models
+    from app.agents.keypool import key_pool
+
+    assert keys["1111"]["status"] == "available" and keys["2222"]["status"] == "available"
+    assert key_pool.model_blocked(keys["1111"]["id"], "m-1") and not key_pool.model_blocked(keys["2222"]["id"], "m-1")
     assert keys["2222"]["requests"] >= 6
 
     files = api.get(f"/api/runs/{run['id']}/files").json()

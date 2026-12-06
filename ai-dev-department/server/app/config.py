@@ -259,6 +259,16 @@ class Settings(BaseSettings):
     KEYPOOL_MAX_PARALLEL_PER_KEY: int = 4  # 0 = unlimited
     KEYPOOL_MAX_WAIT_SECONDS: float = 1800  # every key limited: wait this long for one to come back
     KEYPOOL_CHECKER_ENABLED: bool = True
+    # keys that are only busy (MAX_PARALLEL calls in flight, e.g. a slow local model): wait this long
+    # before the call gives up - busy is not a limit and does not move the turn to another model sooner
+    KEYPOOL_BUSY_WAIT_SECONDS: float = 900
+    # a lease not released after this long stops counting as «in flight» (a release lost on a dropped
+    # connection must not leave the key «busy» for good)
+    KEYPOOL_LEASE_STALE_SECONDS: float = 1200
+    # free models only: models that cost money (a price in the service's list, a 402 «requires credits»,
+    # Gemini's «limit: 0» free tier) are left out of the model lists, the picker and the auto fallback
+    MODELS_FREE_ONLY: bool = True
+    PAID_MODELS_FILE: Path = DATA_DIR / "paid_models.json"  # what calls taught: these models cost money
     # --- Radar: AI news and the catalogue of API services (app/radar) ---
     # One background task reads the sources (RSS, OpenRouter's model list, the limit pages of
     # providers) with conditional GETs; nothing new costs a 304. RADAR_FILE keeps the state.
@@ -286,6 +296,15 @@ class Settings(BaseSettings):
     # Claude Code engine: when every key of the model's provider is limited and the role has no
     # fallback left, the strongest model of another provider with a free key takes over the turn
     ENGINE_AUTO_FALLBACK: bool = True
+    # a model the turn moved away from (limit, a paid model, an empty answer) is not taken back for this
+    # long, doubled on every repeat: no ping-pong between two limited models
+    ENGINE_ROUTE_COOLDOWN_SECONDS: float = 600
+    # the auto fallback checks a candidate with a tiny tool call before handing it the turn (30 min cache)
+    ENGINE_PROBE_FALLBACKS: bool = True
+    # Claude Code's small/fast model (titles, summaries of fetched pages, quick checks): «auto» = the
+    # strongest Groq model when there is a Groq key (its free tier is fast, and the main model's limits
+    # are kept for the work), «off» = the role's model as before, or «provider:model»
+    ENGINE_SMALL_MODEL: str = "auto"
     # tokens one request may hold per provider (free-tier tokens-per-minute caps): a Claude Code
     # request (~15-25k tokens) is not sent where it cannot fit. «provider:tokens,...»; a 413 teaches more
     ENGINE_PROVIDER_TOKEN_CAPS: str = "groq:12000"

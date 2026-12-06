@@ -117,6 +117,38 @@ async def status(refresh: bool = False) -> dict:
     return out
 
 
+async def small_model(user_id: int, exclude: set[str] = frozenset()) -> dict | None:
+    """Where Claude Code's small/fast requests go (ENGINE_SMALL_MODEL): «auto» = the strongest free Groq
+    model when there is a working Groq key (fast; its small per-minute limit fits these requests),
+    «provider:model» = that one, «off» (or nothing fitting) = None: the role's model as before."""
+    choice = str(getattr(get_settings(), "ENGINE_SMALL_MODEL", "auto") or "off").strip()
+    if choice.lower() in ("off", "none", "false", "0", ""):
+        return None
+    from app.agents.keypool import key_pool
+
+    if choice.lower() != "auto":
+        provider, _, model = choice.partition(":")
+        if provider in PROVIDERS and model and await key_pool.has_available(user_id, provider, model):
+            return {"provider": provider, "model": model}
+        return None
+    if not await key_pool.has_available(user_id, "groq"):
+        return None
+    from app.agents import paid
+    from app.engine import proxy
+
+    try:
+        found = await proxy._candidates(user_id)
+    except Exception:
+        logger.debug("small model: no model list", exc_info=True)
+        return None
+    for c in found:
+        if (c["provider"] == "groq" and c["model"] not in exclude and c.get("tools") is not False
+                and not (paid.free_only() and paid.is_paid("groq", c["model"]))
+                and await key_pool.has_available(user_id, "groq", c["model"])):
+            return {"provider": "groq", "model": c["model"]}
+    return None
+
+
 def anthropic_capable(spec: AgentSpec) -> bool:
     """Can Claude Code run on this role's model? Every provider of the catalogue: the proxy speaks
     the Anthropic API to those that have it and translates to the OpenAI protocol for the rest."""
@@ -304,13 +336,14 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
                    parent: str | None = None, description: str = "Claude Code", session: str | None = None,
                    skills=_ROLE_SKILLS, disallowed: list[str] | None = None, extra_prompt: str = "",
                    defer_files: list | None = None, out: dict | None = None,
-                   max_minutes: float | None = None) -> str:
+                   max_minutes: float | None = None, new_session: bool = False) -> str:
     """Run one turn with Claude Code; returns the final text. Raises on failure.
 
     The chat's turn: the defaults. «Super agent» runs more of them in one turn: an executor in its own
     copy of the project (workspace), shown as its own agent (agent_id, parent), with its own Claude Code
     conversation (session, continued for rework), only the skills its part needs (skills: names), tools
-    it must not use (disallowed); files it shows wait until its work is merged (defer_files)."""
+    it must not use (disallowed); files it shows wait until its work is merged (defer_files).
+    new_session: do not continue the chat's Claude Code conversation (it was a «Super agent» planner's)."""
     binary = find_binary()
     if binary is None:
         raise RuntimeError("Claude Code is not installed on the server")
@@ -333,6 +366,13 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
         models.setdefault(f["model"], f["provider"])
     by_role = {r: sp.model for r, sp in specs.items()}
     small = by_role.get("Tester") or by_role.get("Reviewer") or lead.model
+    quick = await small_model(st.user_id, exclude={lead.model})
+    if quick is not None and quick["model"] not in models:
+        # Claude Code's own small requests (titles, summaries of fetched pages, quick checks) go to a fast
+        # free model; the main model's limits stay for the work. A request too big for it goes to the old one.
+        models[quick["model"]] = quick["provider"]
+        small_fallback = {"provider": models.get(small) or lead.provider, "model": small}
+        small = quick["model"]
 
     async def emit(agent_id: str, event: dict) -> None:
         await st.event(agent_id, event)
@@ -342,6 +382,8 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
     chains: dict[str, list[dict]] = {}
     for sp in [lead, *specs.values()]:
         chains.setdefault(sp.model, [f for f in sp.fallbacks if f.get("provider") in PROVIDERS and f.get("model")])
+    if quick is not None and small == quick["model"]:
+        chains[small] = [small_fallback]
     access = proxy.RunAccess(user_id=st.user_id, run_id=st.run_id, models=models, default_provider=lead.provider,
                              workspace=ws, emit=emit, should_continue=st.alive, fallbacks=chains, agent_id=agent_id,
                              defer_files=defer_files, chat_id=getattr(chat, "id", None))
@@ -368,7 +410,8 @@ async def run_turn(st: RunState, lead_role: str, lead: AgentSpec, prompt: str, *
         append += "\n\n" + REMOTE_PROMPT
 
     explicit = session  # a «Super agent» step names its conversation before the start
-    session = session or (getattr(chat, "engine_session", None) if chat is not None else None)
+    if not new_session:  # new_session: the chat's earlier turns come along as text (see history below)
+        session = session or (getattr(chat, "engine_session", None) if chat is not None else None)
     resume = bool(session) and any((home / ".claude" / "projects").glob(f"*/{session}.jsonl"))
     if not resume:
         session = explicit or str(uuid.uuid4())

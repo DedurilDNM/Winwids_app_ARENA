@@ -154,6 +154,8 @@ class StreamTranslator:
         self.usage = {"input_tokens": 0, "output_tokens": 0}
         self.buf = bytearray()
         self.done = False
+        self.working = False  # the model answers: text, a tool call or its reasoning came
+        self.error = ""  # an error inside the stream («data: {"error": ...}»)
 
     def _start(self) -> list[bytes]:
         if self.started:
@@ -191,11 +193,17 @@ class StreamTranslator:
         return out
 
     def chunk(self, chunk: dict) -> list[bytes]:
+        if chunk.get("error") and not chunk.get("choices"):
+            err = chunk["error"]
+            self.error = str(err.get("message") if isinstance(err, dict) else err)
+            return []
         out = self._start()
         if chunk.get("usage"):
             self.usage = _usage(chunk["usage"])
         for choice in chunk.get("choices") or []:
             delta = choice.get("delta") or {}
+            if delta.get("content") or delta.get("tool_calls") or delta.get("reasoning_content") or delta.get("reasoning"):
+                self.working = True
             text = delta.get("content")
             if isinstance(text, str) and text:
                 if self.open != "text":

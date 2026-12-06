@@ -215,7 +215,12 @@ class Turn {
     if (e.type === "model_switch") { this.note(t("Модель {a} недоступна ({why}) — работаю на {b}", { a: d.from, why: d.reason, b: d.to }), "refresh-cw"); return; }
     if (e.type === "super_retry") { this.note(t("Шаг «{s}» прервал сбой API модели — повторю через {n} с", { s: d.description || d.agent, n: d.in }), "refresh-cw"); return; }
     if (e.type === "resumed") { this.note(t("Сервер перезапускался — продолжаю с места остановки"), "refresh-cw"); return; }
-    if (e.type === "keys_waiting") { this.note(t("Все ключи {p} заняты или в лимите — жду свободный", { p: d.provider }), "clock"); return; }
+    if (e.type === "keys_waiting") {
+      const msg = d.why === "busy" ? "Все ключи {p} заняты другими запросами — жду свободный"
+        : d.why === "limited" ? "Все ключи {p} в лимите — жду, пока какой-нибудь освободится"
+        : "Все ключи {p} заняты или в лимите — жду свободный";
+      this.note(t(msg, { p: d.provider }), "clock"); return;
+    }
     if (e.type === "auto_models") {
       this.note(d.status === "started" ? t("Роли ещё не настроены — подбираю самые сильные доступные модели…")
         : `${t("Модели")}: ${(d.assignments || []).map((x) => `${roleName(x.role)} — ${x.model}`).join(", ")}`, "users");

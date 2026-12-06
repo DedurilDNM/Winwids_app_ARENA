@@ -373,12 +373,22 @@ async def execute(run_id: int, resume: bool = False) -> None:
             text = await super_agent.run(st, role, spec, prompt, phase=phase or "plan", chat=chat, use_cc=use_cc,
                                          history=history, resume=resume, plan=await last_plan(chat_id, run_id),
                                          continue_from=continue_from)
-        elif await claude_code.should_use(await _user_engine(user_id), spec):
-            chat = await _get_chat(chat_id) if chat_id else None
-            text = await claude_code.run_turn(st, role, spec, ask, mode=mode, chat=chat, history=history)
         else:
-            text = await _run_node(st, role, ask, "lead", None, 0 if mode == "department" else 99, spec=spec,
-                                   history=history)
+            after_super = False
+            if chat_id and not resume:  # right after «Super agent»: not its planner's conversation, its work in the folder
+                from app.agents import super_agent
+
+                async with SessionLocal() as db:
+                    note, after_super = await super_agent.handover(db, chat_id, run_id, ws)
+                if note:
+                    ask = f"{note}\n\n---\n\n{ask}"
+            if await claude_code.should_use(await _user_engine(user_id), spec):
+                chat = await _get_chat(chat_id) if chat_id else None
+                text = await claude_code.run_turn(st, role, spec, ask, mode=mode, chat=chat, history=history,
+                                                  new_session=after_super)
+            else:
+                text = await _run_node(st, role, ask, "lead", None, 0 if mode == "department" else 99, spec=spec,
+                                       history=history)
         await _finish(run_id, status="done", result=text, **st.counters)
     except asyncio.CancelledError:
         if _SHUTTING_DOWN and run_id not in _STOP:

@@ -34,6 +34,10 @@ os.environ["RADAR_ENABLED"] = "false"  # no network: test_radar drives the radar
 os.environ["RADAR_FILE"] = str(_TMP / "radar.json")
 os.environ["SANDBOX_VM_KEYS"] = str(_TMP / "sandbox-keys.json")  # none: sandboxes stay local (test_sandbox_vm)
 
+os.environ["PAID_MODELS_FILE"] = str(_TMP / "paid_models.json")
+os.environ["ENGINE_PROBE_FALLBACKS"] = "false"  # no tiny check calls before a switch (test_engine turns it on)
+os.environ["ENGINE_SMALL_MODEL"] = "off"  # Claude Code's small model stays the role's (test_engine checks auto)
+os.environ["MODELS_FREE_ONLY"] = "false"  # the catalogues of the tests carry prices; test_free_models turns it on
 os.environ["DISK_HOUSEKEEPING_MINUTES"] = "0"  # never clean the real data/ folder from tests
 os.environ["TEST_DB_PATH"] = str(_TMP / "test.db")
 
@@ -48,3 +52,17 @@ def _reset_rate_limiter():
     from app.deps import limiter
 
     limiter._storage.reset()
+
+
+@_pytest.fixture(autouse=True)
+def _reset_learned_model_limits():
+    """What one test taught the proxy and the key pool (a context too small, a paid model, a model
+    blocked on a key, a checked fallback) must not leak into the next one."""
+    from app.agents import paid
+    from app.agents.keypool import key_pool
+    from app.engine import proxy
+
+    for d in (proxy._CTX_TOO_BIG, proxy._PROBED, proxy._LEARNED_CAPS, key_pool._model_blocks):
+        d.clear()
+    paid.forget_all()
+    yield

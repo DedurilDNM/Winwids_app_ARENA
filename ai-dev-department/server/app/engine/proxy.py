@@ -81,6 +81,25 @@ def fits(provider: str, tokens: int) -> bool:
 
 
 _OUT_LIMITS: dict[tuple[str, str], int] = {}  # (provider, model) -> tokens a minute it takes (input + max_tokens)
+_CTX_TOO_BIG: dict[tuple[str, str], int] = {}  # (provider, model) -> a request this big did not fit its context
+
+# what services answer when the conversation is longer than the model's context window
+CONTEXT_WORDS = re.compile(r"context length|context_length|maximum context|context window|context size|"
+                           r"prompt is too long|input is too long|too many (?:input )?tokens|reduce the length|"
+                           r"exceeds the (?:available |maximum )?context|max_model_len|maximum input length", re.I)
+
+
+def context_error(status: int, message: str) -> bool:
+    return status in (400, 413, 422) and bool(CONTEXT_WORDS.search(message or ""))
+
+
+def learn_context(provider: str, model: str, tokens: int) -> None:
+    _CTX_TOO_BIG[(provider, model)] = min(tokens, _CTX_TOO_BIG.get((provider, model), tokens))
+
+
+def fits_context(provider: str, model: str, tokens: int) -> bool:
+    too_big = _CTX_TOO_BIG.get((provider, model))
+    return too_big is None or tokens < too_big * 0.9
 
 
 def limit_and_requested(detail: str) -> tuple[int, int] | None:
@@ -103,6 +122,8 @@ def fitted_max_tokens(provider: str, model: str, payload: dict, input_tokens: in
 
 def learn_cap(provider: str, tokens: int, detail: str) -> None:
     """A 413 «too large»: remember the provider's limit (Groq says «Limit 8000»), else just under this size."""
+    if provider == "custom":  # «custom» is many aggregators (NVIDIA, a local model): one's limit is not another's
+        return
     found = re.search(r"limit\D{0,3}(\d{3,8})", detail, re.I)
     cap = min(int(found.group(1)), tokens - 1) if found else tokens - 1  # below this request, whatever we estimate
     cap = max(1, cap)
@@ -195,6 +216,25 @@ class RunAccess:
     # here and shown once its work is merged into the chat's folder (None = show them right away)
     defer_files: list | None = None
     chat_id: int | None = None  # the chat whose folder this is (its preview gets a link in the chat)
+    # (provider, model) -> (until, strikes, why): the turn moved away from it and does not take it back
+    # before then (ENGINE_ROUTE_COOLDOWN_SECONDS, doubled per strike): no ping-pong between limited models
+    cool: dict = field(default_factory=dict)
+
+
+def cooling(access: RunAccess, route: dict) -> str | None:
+    """Why the run does not use this model right now, or None."""
+    got = access.cool.get((route.get("provider"), route.get("model")))
+    if got is None or got[0] <= time.monotonic():
+        return None
+    return got[2]
+
+
+def cool_down(access: RunAccess, route: dict, why: str, seconds: float | None = None) -> None:
+    key = (route.get("provider"), route.get("model"))
+    _, strikes, _ = access.cool.get(key, (0.0, 0, ""))
+    base = float(getattr(get_settings(), "ENGINE_ROUTE_COOLDOWN_SECONDS", 600) or 0)
+    wait = seconds if seconds is not None else base * (2 ** min(strikes, 5))
+    access.cool[key] = (time.monotonic() + wait, strikes + 1, why)
 
 
 _RUNS: dict[str, RunAccess] = {}
@@ -268,22 +308,62 @@ async def _candidates(user_id: int) -> list[dict]:
     return found
 
 
-async def strongest_available(user_id: int, skip: set[tuple[str, str]], tokens: int = 0) -> dict | None:
-    """The strongest model of a provider that has a free key right now and room for a request this
-    big (Groq's free tier takes 6-12k tokens a minute, a Claude Code request is ~15-25k), or None."""
+_PROBED: dict[tuple[int, str, str], tuple[float, bool, str]] = {}  # (user, provider, model) -> (when, works, why)
+
+
+async def checked(user_id: int, provider: str, model: str) -> tuple[bool, str]:
+    """Does the model answer and call a tool right now (a tiny request; 30 min cache, 5 min for a failure)?"""
+    if not bool(getattr(get_settings(), "ENGINE_PROBE_FALLBACKS", True)):
+        return True, "not checked"
+    got = _PROBED.get((user_id, provider, model))
+    if got is not None and time.monotonic() - got[0] < (1800 if got[1] else 300):
+        return got[1], got[2]
+    from app.agents import model_picker
+
+    try:
+        works, why = await model_picker.probe(user_id, provider, model, timeout=45)
+    except Exception as exc:  # a check that breaks says nothing about the model
+        logger.debug("fallback check failed", exc_info=True)
+        return True, type(exc).__name__
+    _PROBED[(user_id, provider, model)] = (time.monotonic(), works, why)
+    logger.info("Engine proxy: checked %s:%s for the fallback: %s", provider, model, why)
+    return works, why
+
+
+async def strongest_available(user_id: int, skip: set[tuple[str, str]], tokens: int = 0,
+                              access: RunAccess | None = None) -> dict | None:
+    """The strongest free model of a provider that has a free key right now, room for a request this
+    big (Groq's free tier takes 6-12k tokens a minute, a Claude Code request is ~15-25k; a model whose
+    context was too small for this conversation), that the run did not just leave, and that answers a
+    tiny tool call (ENGINE_PROBE_FALLBACKS). None if there is none."""
     try:
         found = await _candidates(user_id)
     except Exception:
         logger.warning("Engine proxy: could not list the models for a fallback", exc_info=True)
         return None
-    free: dict[str, bool] = {}
+    from app.agents import paid
+
+    free: dict[tuple[str, str], bool] = {}
+    probes = 0
     for c in found:
-        if (c["provider"], c["model"]) in skip or not fits(c["provider"], tokens):
+        route = {"provider": c["provider"], "model": c["model"]}
+        if ((c["provider"], c["model"]) in skip or not fits(c["provider"], tokens)
+                or not fits_context(c["provider"], c["model"], tokens)
+                or (access is not None and cooling(access, route))
+                or (paid.free_only() and paid.is_paid(c["provider"], c["model"]))):
             continue
-        if c["provider"] not in free:
-            free[c["provider"]] = await key_pool.has_available(user_id, c["provider"], c["model"])
-        if free[c["provider"]]:
-            return {"provider": c["provider"], "model": c["model"]}
+        if (c["provider"], c["model"]) not in free:
+            free[(c["provider"], c["model"])] = await key_pool.has_available(user_id, c["provider"], c["model"])
+        if not free[(c["provider"], c["model"])]:
+            continue
+        if probes >= 4:  # enough tiny requests for one switch: take the next one unchecked
+            return route
+        probes += 1
+        works, why = await checked(user_id, c["provider"], c["model"])
+        if works:
+            return route
+        if access is not None:
+            cool_down(access, route, f"не прошёл проверку ({why})")
     return None
 
 
@@ -375,10 +455,19 @@ class _Routes:
     def __init__(self, access: RunAccess, requested: str, body: dict, raw: bytes):
         self.access, self.requested, self._body, self._raw = access, requested, body, raw
         first = {"provider": access.models.get(requested) or access.default_provider, "model": requested}
-        self.options = list(access.reroute.get(requested) or [first] + [
-            f for f in access.fallbacks.get(requested, []) if f.get("model") and f.get("provider")
-            and (f["provider"], f["model"]) != (first["provider"], first["model"])])
+        rerouted = access.reroute.get(requested)
+        if rerouted:
+            # the model asked for (the user's choice, e.g. a local model) comes back first once its
+            # cool-down is over; a repeat failure sends the turn on again, with a longer cool-down
+            back = not cooling(access, first) and all((o["provider"], o["model"]) != (first["provider"], first["model"])
+                                                      for o in rerouted)
+            self.options = ([first] if back else []) + list(rerouted)
+        else:
+            self.options = [first] + [
+                f for f in access.fallbacks.get(requested, []) if f.get("model") and f.get("provider")
+                and (f["provider"], f["model"]) != (first["provider"], first["model"])]
         self.index = 0
+        self.trouble = 0  # keys of the current model that failed this request (a flapping key loops otherwise)
         self.auto_tried = not bool(getattr(get_settings(), "ENGINE_AUTO_FALLBACK", True))
         self.max_out: dict[tuple[str, str], int] = {}  # max_tokens a 413 showed the model can take
         self.sanitize = access.sanitize
@@ -394,6 +483,11 @@ class _Routes:
     def more(self) -> bool:
         return self.index < len(self.options) - 1 or not self.auto_tried
 
+    def fits_here(self) -> bool:
+        """Can the current model take a request this big (its known per-request cap and context)?"""
+        tokens = estimate_tokens(self._raw)
+        return fits(self.provider, tokens) and fits_context(self.provider, self.model, tokens)
+
     def body(self) -> dict:
         out = self._body if self.model == self.requested else for_model(self._body, self.model)
         if self.sanitize >= 1 or self.provider in STRIP_THINKING:
@@ -407,20 +501,27 @@ class _Routes:
             return self._raw
         return json.dumps(self.body(), ensure_ascii=False).encode()
 
-    async def advance(self, reason: str) -> bool:
-        """Move on to the next model; False if there is none."""
-        if self.index >= len(self.options) - 1:
+    async def advance(self, reason: str, cool: float | None = None) -> bool:
+        """Move on to the next model; False if there is none. The model left behind cools down for the
+        run (cool: seconds; default ENGINE_ROUTE_COOLDOWN_SECONDS, doubled per repeat)."""
+        old = self.options[self.index]
+        nxt = self.index + 1
+        while nxt < len(self.options) and cooling(self.access, self.options[nxt]):
+            nxt += 1  # a fallback the run just left: not again so soon
+        if nxt >= len(self.options):
             if self.auto_tried:
                 return False
             self.auto_tried = True
             best = await strongest_available(self.access.user_id,
                                              {(o["provider"], o["model"]) for o in self.options},
-                                             estimate_tokens(self._raw))
+                                             estimate_tokens(self._raw), access=self.access)
             if best is None:
                 return False
             self.options.append(best)
-        old = self.options[self.index]
-        self.index += 1
+            nxt = len(self.options) - 1
+        cool_down(self.access, old, reason, cool)
+        self.index = nxt
+        self.trouble = 0
         new = self.options[self.index]
         self.access.reroute[self.requested] = self.options[self.index:]
         logger.info("Engine proxy: run=%s %s:%s -> %s:%s (%s)", self.access.run_id, old["provider"], old["model"],
@@ -464,21 +565,52 @@ async def _forward(token: str, request: Request, path: str) -> Response:
     transient = 0
     started = time.monotonic()
     switch_after = float(getattr(get_settings(), "AGENT_FALLBACK_AFTER_SECONDS", 60))
+    failed_keys: set[int] = set()  # keys that failed this request with a key problem (a flapping key loops)
+
+    async def wanted() -> bool:
+        """The run goes on and Claude Code still waits for this answer (a request left behind by a
+        finished turn or a killed Claude Code must not loop on the pool for hours)."""
+        if token not in _RUNS:
+            return False
+        try:
+            if await request.is_disconnected():
+                return False
+        except Exception:
+            pass
+        return access.should_continue is None or bool(await access.should_continue())
+
     while True:
+        if not await wanted():
+            logger.info("Engine proxy: run=%s is over or Claude Code went away; the request is dropped", access.run_id)
+            return _anthropic_error(499, "api_error", "the run is over")
+        tokens_now = estimate_tokens(raw)
+        if routes.more() and not routes.fits_here():
+            # a request bigger than the model takes (its per-minute cap, or a context it overflowed before)
+            # (no cool-down: the next, smaller request may well fit - Claude Code's small model on Groq)
+            if await routes.advance("запрос больше лимита модели" if not fits(routes.provider, tokens_now)
+                                    else "разговор длиннее контекста модели", cool=0):
+                transient = 0
+                continue
         # every key of this provider is limited: another model takes over at once (the turn goes on,
-        # the whole conversation is in the request); only busy keys are worth a short wait
+        # the whole conversation is in the request); busy keys (calls in flight) are waited for
         if routes.more() and not await key_pool.has_available(access.user_id, routes.provider, routes.model):
             if await routes.advance("все ключи в лимите" + await _keys_state(access.user_id, routes.provider)):
                 transient = 0
                 continue
         provider, model = routes.provider, routes.model
         try:
-            lease = await key_pool.lease(access.user_id, provider, model, should_continue=access.should_continue,
+            lease = await key_pool.lease(access.user_id, provider, model, should_continue=wanted,
                                          max_wait=switch_after if routes.more() else None)
         except llm.LLMError as exc:
-            if routes.more() and await routes.advance(llm.short_reason(exc.outcome, exc.status)):
+            # keys that are only busy (a slow local model answering other calls) are not a limit
+            reason = ("все ключи заняты другими запросами" if exc.busy
+                      else llm.short_reason(exc.outcome, exc.status))
+            if routes.more() and await routes.advance(reason, cool=300 if exc.busy else None):
                 transient = 0
                 continue
+            if exc.busy:  # Claude Code waits and asks again
+                return _anthropic_error(529, "overloaded_error", f"Все ключи {provider} заняты другими запросами "
+                                                                 f"({model}); повторите чуть позже.")
             if exc.outcome == RATE_LIMITED:
                 return _anthropic_error(429, "rate_limit_error", str(exc))
             # never 401/403: Claude Code reads them as its own sign-in failing («Failed to authenticate»)
@@ -518,6 +650,10 @@ async def _forward(token: str, request: Request, path: str) -> Response:
         try:
             upstream = await client.send(client.build_request("POST", target, content=send_body,
                                                               headers=out_headers), stream=True)
+        except asyncio.CancelledError:
+            await client.aclose()
+            await key_pool.release(lease, TRANSIENT)
+            raise
         except httpx.HTTPError as exc:
             await client.aclose()
             await key_pool.release(lease, TRANSIENT)
@@ -566,11 +702,44 @@ async def _forward(token: str, request: Request, path: str) -> Response:
                 logger.warning("Engine proxy: the web page from %s: title=%r server=%r cf-mitigated=%r",
                                target.split("?")[0], title, upstream.headers.get("server", ""),
                                upstream.headers.get("cf-mitigated", ""))
+            from app.agents import paid
+
+            paid_model = paid.paid_answer(status_code, message)  # key_outcome() blocked the model on the key
             await key_pool.release(lease, outcome, status=status_code, retry_after=retry,
                                    reason=llm.page_reason(page, status_code) if outcome in KEY_PROBLEMS else None)
             if outcome in KEY_PROBLEMS:
                 logger.info("Engine proxy: %s key …%s -> %s; trying another key", provider, lease.tail, outcome)
+                if lease.key_id in failed_keys:
+                    # the same key failed this request twice (it came back after a check and failed again):
+                    # another model takes the turn instead of looping on it
+                    if routes.more() and await routes.advance(llm.short_reason(outcome, status_code)):
+                        transient = 0
+                        continue
+                    if outcome == RATE_LIMITED:
+                        return _anthropic_error(429, "rate_limit_error", f"{provider}:{model}: {message[:300]}")
+                    return _anthropic_error(400, "invalid_request_error",
+                                            f"Нет рабочего ключа {provider} для {model}"
+                                            f"{await _keys_state(access.user_id, provider)}. Проверьте ключи в "
+                                            "Настройках или выберите для роли модель другого провайдера.")
+                failed_keys.add(lease.key_id)
                 continue  # another key of the pool (or wait for one)
+            if paid_model:
+                # the model costs money the key does not have (OpenRouter «can only afford», Gemini «limit: 0»):
+                # the key is fine for the free models; this one is left out from now on
+                if routes.more() and await routes.advance("платная модель", cool=24 * 3600):
+                    transient = 0
+                    continue
+                return _anthropic_error(400, "invalid_request_error",
+                                        f"Модель {provider}:{model} платная, а ключ бесплатный (кредитов нет). "
+                                        f"Выберите бесплатную модель. Ответ сервиса: {message[:300]}")
+            if context_error(status_code, message) and not limit_and_requested(message):
+                learn_context(provider, model, estimate_tokens(send_body))
+                if routes.more() and await routes.advance("разговор длиннее контекста модели", cool=6 * 3600):
+                    transient = 0
+                    continue
+                return _anthropic_error(400, "invalid_request_error",
+                                        f"prompt is too long: разговор не помещается в контекст {provider}:{model}. "
+                                        f"Ответ сервиса: {message[:300]}")
             if outcome == TRANSIENT:
                 transient += 1
                 # a firewall's block seldom lifts in seconds: one more try, then another model takes the turn
@@ -655,8 +824,50 @@ async def _forward(token: str, request: Request, path: str) -> Response:
                     time.monotonic() - sent_at)
         if openai_mode:
             if "event-stream" in upstream.headers.get("content-type", ""):
-                return StreamingResponse(_relay_openai(upstream, client, lease, access, model, started),
-                                         media_type="text/event-stream", headers={"cache-control": "no-cache"})
+                # nothing is sent to Claude Code before the model shows it is answering: an empty stream or
+                # an error inside it (NVIDIA: HTTP 200, then nothing) would end the turn as an empty answer
+                tr = translate.StreamTranslator(model)
+                head: list[bytes] = []
+                chunks = upstream.aiter_bytes()
+                why = None
+                try:
+                    async for chunk in chunks:
+                        head += tr.feed(chunk)
+                        if tr.working or tr.done:
+                            break
+                except httpx.HTTPError as exc:
+                    why = f"поток оборвался ({type(exc).__name__})"
+                except asyncio.CancelledError:
+                    await upstream.aclose()
+                    await client.aclose()
+                    await key_pool.release(lease, TRANSIENT)
+                    raise
+                if why is None and not tr.working:
+                    why = f"ошибка в ответе: {tr.error[:200]}" if tr.error else "пустой ответ"
+                if why is not None:
+                    await upstream.aclose()
+                    await client.aclose()
+                    await key_pool.release(lease, TRANSIENT)
+                    logger.warning("Engine proxy: run=%s %s model=%s key …%s -> HTTP 200 without an answer (%s) "
+                                   "~%s tokens", access.run_id, provider, model, lease.tail, why,
+                                   estimate_tokens(send_body))
+                    if tr.error and context_error(400, tr.error):
+                        learn_context(provider, model, estimate_tokens(send_body))
+                        if routes.more() and await routes.advance("разговор длиннее контекста модели", cool=6 * 3600):
+                            transient = 0
+                            continue
+                    transient += 1
+                    if transient <= 1:  # once more on the same model: it may have been a hiccup
+                        await asyncio.sleep(2.0)
+                        continue
+                    if routes.more() and await routes.advance(f"модель не ответила ({why})"):
+                        transient = 0
+                        continue
+                    return _anthropic_error(529, "overloaded_error", f"{provider}:{model} не ответил: {why}")
+                return _Stream(_relay_openai(upstream, client, lease, access, model, started, tr=tr, head=head,
+                                             chunks=chunks),
+                               cleanup=_closer(upstream, client, lease),
+                               media_type="text/event-stream", headers={"cache-control": "no-cache"})
             data = await upstream.aread()
             await upstream.aclose()
             await client.aclose()
@@ -715,8 +926,35 @@ async def _forward(token: str, request: Request, path: str) -> Response:
                                                       int(usage.get("output_tokens") or 0)))
             return Response(data, status_code=upstream.status_code,
                             media_type=upstream.headers.get("content-type", "application/json"))
-        return StreamingResponse(_relay(upstream, client, lease, access, model, started), status_code=upstream.status_code,
-                                 media_type="text/event-stream", headers={"cache-control": "no-cache"})
+        return _Stream(_relay(upstream, client, lease, access, model, started), cleanup=_closer(upstream, client, lease),
+                       status_code=upstream.status_code, media_type="text/event-stream",
+                       headers={"cache-control": "no-cache"})
+
+
+class _Stream(StreamingResponse):
+    """A streamed answer that always gives its key back: when Claude Code goes away before the stream
+    starts, the generator never runs and its own cleanup never would (the key stayed «busy» for good)."""
+
+    def __init__(self, content, *, cleanup, **kwargs):
+        super().__init__(content, **kwargs)
+        self._cleanup = cleanup
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._cleanup()
+
+
+def _closer(upstream: httpx.Response, client: httpx.AsyncClient, lease):
+    async def close() -> None:
+        try:
+            await upstream.aclose()
+            await client.aclose()
+        except Exception:
+            logger.debug("closing a provider stream failed", exc_info=True)
+        await key_pool.release(lease, TRANSIENT)  # a no-op when the stream already gave the key back
+    return close
 
 
 async def _relay(upstream: httpx.Response, client: httpx.AsyncClient, lease, access: RunAccess,
@@ -750,13 +988,17 @@ async def _relay(upstream: httpx.Response, client: httpx.AsyncClient, lease, acc
 
 
 async def _relay_openai(upstream: httpx.Response, client: httpx.AsyncClient, lease, access: RunAccess,
-                        model: str, started: float):
-    """An OpenAI stream, translated into Anthropic events on the fly."""
-    tr = translate.StreamTranslator(model)
+                        model: str, started: float, tr: translate.StreamTranslator | None = None,
+                        head: list[bytes] | None = None, chunks=None):
+    """An OpenAI stream, translated into Anthropic events on the fly (head: the events of the part
+    already read, chunks: the rest of the stream)."""
+    tr = tr or translate.StreamTranslator(model)
     outcome = OK
-    first = None
+    first = time.monotonic() if head else None
     try:
-        async for chunk in upstream.aiter_bytes():
+        for event in head or []:
+            yield event
+        async for chunk in (chunks if chunks is not None else upstream.aiter_bytes()):
             if first is None:
                 first = time.monotonic()
             for event in tr.feed(chunk):

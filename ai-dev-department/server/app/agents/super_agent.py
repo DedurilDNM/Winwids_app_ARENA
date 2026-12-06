@@ -1118,3 +1118,61 @@ async def run(st, role: str, lead: AgentSpec, prompt: str, *, phase: str, chat, 
         return await execute(st, role, lead, plan.get("request") or prompt, chat=chat, use_cc=use_cc, plan=plan,
                              history=history, resume=resume)
     return await plan_turn(st, role, lead, prompt, chat=chat, use_cc=use_cc, history=history, previous=plan)
+
+
+# ------------------------------------------------------------------ another mode after the team
+
+HANDOVER_PLAN = ("Note from AIDD: earlier in this chat the «Super agent» mode only made a plan (its answer above); "
+                 "nothing of it was built. You are not that planner and nobody waits for an approval: do what the "
+                 "user asks now yourself, in this project folder (if they ask to build the plan, build it).")
+
+
+async def handover(db, chat_id: int | None, before: int, chat_ws: Path) -> tuple[str, bool]:
+    """A turn in another mode (single, department, plan) right after «Super agent»: (a note for the agent,
+    whether the last turn was a «Super agent» one). The agent must not continue the planner's conversation
+    (it would keep waiting for «ок»), and a team turn that stopped half way leaves its merged parts only in
+    its own copy - they are put into the chat's folder first, so the agent sees the work."""
+    from sqlalchemy import select
+
+    from app.models import AgentRun
+
+    if not chat_id:
+        return "", False
+    last = (await db.execute(select(AgentRun).where(AgentRun.chat_id == chat_id, AgentRun.id < before)
+                             .order_by(AgentRun.id.desc()).limit(1))).scalar()
+    if last is None or last.mode != "super":
+        return "", False
+    team = await continuable(db, chat_id, before=before)
+    if team is None:
+        return (HANDOVER_PLAN if last.phase in (None, "plan") else ""), True
+    state = load_state(team.id)
+    plan = state.get("plan") or {}
+    merged = [p["id"] for p in plan.get("parts") or [] if (state.get("parts", {}).get(p["id"]) or {}).get("status") == "merged"]
+    todo = unfinished_parts(state)
+    moved = 0
+    if merged and not state.get("synced") and state.get("base"):
+        root = sbx.runs_root(chat_id, int(state.get("root_run") or team.id))
+        box = await asyncio.to_thread(sbx.LocalSandbox.open, "main", root / "main")
+        if box is not None:
+            try:
+                moved = len(await asyncio.to_thread(box.sync_to, Path(chat_ws), state["base"]))
+                state["synced"] = moved
+                state["files"] = state.get("merged_files") or []
+                save_state(team.id, state)
+                import shutil
+
+                # a later «продолжай» starts from the chat's folder (with this work in it), not the old copy
+                await asyncio.to_thread(shutil.rmtree, root / "main", True)
+                logger.info("Super run %s: %s files of the merged parts handed over to the chat's folder", team.id, moved)
+            except Exception:
+                logger.warning("Super run %s: the merged parts could not be handed over", team.id, exc_info=True)
+    lines = [f"Note from AIDD: the «Super agent» team turn before this one ended ({team.status}) "
+             f"before finishing the plan «{plan.get('title', '')}»."]
+    if merged:
+        lines.append(f"Parts done and merged: {', '.join(merged)}" + (" - their code is in this project folder now."
+                                                                    if moved or state.get("synced") else "."))
+    if todo:
+        lines.append(f"Parts not built: {', '.join(todo)}.")
+    lines.append("You are not the team and nobody waits for a plan approval: do what the user asks now yourself, "
+                 "in this project folder. The plan:\n" + (plan_text(plan) if plan.get("parts") else "(none)"))
+    return "\n".join(lines), True

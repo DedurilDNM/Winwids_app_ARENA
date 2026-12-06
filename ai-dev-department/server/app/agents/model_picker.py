@@ -97,9 +97,10 @@ async def collect(db, user_id: int) -> list[dict]:
 
     keys = list((await db.execute(select(ApiKey).where(ApiKey.user_id == user_id,
                                                        ApiKey.status.in_(("available", "limited"))))).scalars())
-    by_provider: dict[str, ApiKey] = {}
+    by_provider: dict[tuple[str, str], ApiKey] = {}
     for k in sorted(keys, key=lambda k: k.status != "available"):
-        by_provider.setdefault(k.provider, k)
+        # every «custom» aggregator has its own models (NVIDIA, a local model, another router)
+        by_provider.setdefault((k.provider, (k.base_url or "").rstrip("/") if k.provider == "custom" else ""), k)
     found: list[dict] = []
 
     async def one(provider_id: str, key: ApiKey) -> None:
@@ -117,17 +118,30 @@ async def collect(db, user_id: int) -> list[dict]:
                 await client.close()
             except Exception:
                 pass
+        from app.agents import paid
+
+        metas, hidden = paid.keep(provider_id, metas, key.base_url)  # free models only (MODELS_FREE_ONLY)
+        if hidden:
+            logger.info("Model picker: %s: %s paid models left out", provider_id, hidden)
         if provider_id == "arena" and not get_settings().ARENA_DIRECT_MODELS:
             # Arena's direct models are paid from another balance (402 without it): the router only
             metas = [m for m in metas if m["id"] == get_provider("arena").default_model] or [
                 {"id": get_provider("arena").default_model}]
         for meta in metas:
             value = score(meta["id"], meta)
+            label = re.sub(r"\([^)]*\)", "", str(meta.get("label") or "")).strip()
+            if value is not None and provider_id == "custom" and label and label != meta["id"]:
+                # an alias: the Qwen front lists «claude-opus-5-5» for its own «Qwen3.6 35B local» -
+                # the name it is shown under counts as much as the id
+                shown = score(label, meta)
+                value = min(value, shown) if shown is not None else value
             if value is not None:
                 found.append({"provider": provider_id, "model": meta["id"], "score": value,
                               "price_out": meta.get("price_out"), "tools": meta.get("tools")})
 
-    await asyncio.gather(*(one(p, k) for p, k in by_provider.items()))
+    await asyncio.gather(*(one(p, k) for (p, _), k in by_provider.items()))
+    seen: set[tuple[str, str]] = set()  # two aggregators listing the same name: one candidate (the key pool routes it)
+    found = [c for c in found if (c["provider"], c["model"]) not in seen and not seen.add((c["provider"], c["model"]))]
     found.sort(key=lambda c: (-c["score"], c["model"].endswith(":free"), c["provider"], c["model"]))
     return found
 
@@ -146,10 +160,12 @@ async def probe(user_id: int, provider: str, model: str, *, timeout: float = 60)
     req = Request(model=model, max_tokens=300, tools=[PROBE_TOOL],
                   messages=[{"role": "user", "content": "Call the report_ready tool with ready=true. Do not write text."}])
     try:
-        resp = await asyncio.wait_for(key_pool.complete(user_id, provider, req, wait_limit=5), timeout)
+        resp = await asyncio.wait_for(key_pool.complete(user_id, provider, req, wait_limit=5, busy_wait=10), timeout)
     except asyncio.TimeoutError:
         return False, "no answer in time"
     except LLMError as exc:
+        if exc.busy:
+            return True, "busy (calls in flight)"  # it works, it is just answering others
         return False, llm.short_reason(exc.outcome, exc.status)
     except Exception as exc:
         return False, type(exc).__name__
